@@ -1,0 +1,31 @@
+#pragma once
+
+// WEFE - Windows Executable Format Explorer
+// Public C++ API. Include this header for the complete library surface.
+
+#include "wefe/builder.hpp"
+#include "wefe/byteio.hpp"
+#include "wefe/capi.h"
+#include "wefe/certificates.hpp"
+#include "wefe/clr.hpp"
+#include "wefe/debug.hpp"
+#include "wefe/directories.hpp"
+#include "wefe/error.hpp"
+#include "wefe/exceptions.hpp"
+#include "wefe/exports.hpp"
+#include "wefe/headers.hpp"
+#include "wefe/image.hpp"
+#include "wefe/imports.hpp"
+#include "wefe/instrumentation.hpp"
+#include "wefe/limits.hpp"
+#include "wefe/loadconfig.hpp"
+#include "wefe/relocations.hpp"
+#include "wefe/resources.hpp"
+#include "wefe/section.hpp"
+#include "wefe/text.hpp"
+#include "wefe/tls.hpp"
+#include "wefe/types.hpp"
+#include "wefe/validation.hpp"
+#include "wefe/version.hpp"
+#include "wefe/writer.hpp"
+#include "wefe/x64.hpp"

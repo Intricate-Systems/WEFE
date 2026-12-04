@@ -1,0 +1,5 @@
+add_executable(wefe_fuzz_load fuzz_load.cpp)
+target_link_libraries(wefe_fuzz_load PRIVATE WEFE::wefe)
+target_compile_options(wefe_fuzz_load PRIVATE -fsanitize=fuzzer,address,undefined)
+target_link_options(wefe_fuzz_load PRIVATE -fsanitize=fuzzer,address,undefined)
+set_target_properties(wefe_fuzz_load PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
