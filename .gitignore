@@ -16,3 +16,5 @@ cmake-build-*/
 *.so
 *.dylib
 compile_commands.json
+build-fuzz/
+fuzz/findings/

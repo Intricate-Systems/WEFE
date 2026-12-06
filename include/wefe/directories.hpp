@@ -45,8 +45,9 @@ struct DirectoryStatus {
     }
 
     void MarkParsed() {
+        // A warning that was recorded while parsing must survive: State() uses it to report
+        // PartiallyParsed, and callers rely on it instead of treating damaged metadata as clean.
         Parsed = true;
-        Warning.clear();
     }
 
     void MarkUnparsed(std::string reason) {
@@ -76,8 +77,16 @@ class DirectoryBlob {
 public:
     Bytes Data;
     std::vector<BlobPatch> Patches;
+    // Size the data directory entry should advertise. Zero means the whole blob. Some directories
+    // (the exception directory) carry payloads after their table that are not part of the
+    // directory itself.
+    std::size_t DirectorySize = 0;
 
     [[nodiscard]] std::size_t Size() const noexcept { return Data.size(); }
+
+    [[nodiscard]] std::size_t DeclaredSize() const noexcept {
+        return DirectorySize == 0 ? Data.size() : DirectorySize;
+    }
 
     void PutU8(std::uint64_t offset, std::uint8_t value);
     void PutU16(std::uint64_t offset, std::uint16_t value);

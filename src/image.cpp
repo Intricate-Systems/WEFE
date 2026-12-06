@@ -135,6 +135,7 @@ void PeImage::ParseFileLayout(const ImageLoadOptions& options) {
 
     m_Sections.clear();
     m_Sections.reserve(m_CoffHeader.NumberOfSections);
+    std::uint64_t zeroFillBudget = options.MaximumZeroFillBytes;
     for (std::size_t index = 0; index < m_CoffHeader.NumberOfSections; ++index) {
         SectionHeader header = SectionHeader::Parse(reader, tableOffset + index * SectionHeaderSize);
         Bytes data;
@@ -148,6 +149,17 @@ void PeImage::ParseFileLayout(const ImageLoadOptions& options) {
                 data.assign(m_Bytes.begin() + static_cast<std::ptrdiff_t>(begin),
                             m_Bytes.begin() + static_cast<std::ptrdiff_t>(begin + length));
             } else if (options.ZeroFillTruncatedSections) {
+                const std::uint64_t available =
+                    begin < m_Bytes.size() ? m_Bytes.size() - begin : 0;
+                const std::uint64_t missing = length > available ? length - available : 0;
+                if (missing > zeroFillBudget) {
+                    throw Error(ErrorCode::LimitExceeded,
+                                "section '" + header.Name + "' needs " +
+                                    std::to_string(missing) +
+                                    " bytes of zero fill, above the configured limit",
+                                begin);
+                }
+                zeroFillBudget -= missing;
                 m_TruncatedSections = true;
                 data.resize(static_cast<std::size_t>(length), 0);
                 if (begin < m_Bytes.size()) {
@@ -212,6 +224,7 @@ void PeImage::ParseMappedLayout(const ImageLoadOptions& options) {
 
     m_Sections.clear();
     m_Sections.reserve(m_CoffHeader.NumberOfSections);
+    std::uint64_t zeroFillBudget = options.MaximumZeroFillBytes;
     for (std::size_t index = 0; index < m_CoffHeader.NumberOfSections; ++index) {
         SectionHeader header = SectionHeader::Parse(reader, tableOffset + index * SectionHeaderSize);
         Bytes data;
@@ -223,6 +236,16 @@ void PeImage::ParseMappedLayout(const ImageLoadOptions& options) {
                 data.assign(m_Bytes.begin() + static_cast<std::ptrdiff_t>(begin),
                             m_Bytes.begin() + static_cast<std::ptrdiff_t>(begin + extent));
             } else if (options.ZeroFillTruncatedSections) {
+                const std::uint64_t available =
+                    begin < m_Bytes.size() ? m_Bytes.size() - begin : 0;
+                const std::uint64_t missing = extent > available ? extent - available : 0;
+                if (missing > zeroFillBudget) {
+                    throw Error(ErrorCode::LimitExceeded,
+                                "mapped section '" + header.Name + "' needs " +
+                                    std::to_string(missing) +
+                                    " bytes of zero fill, above the configured limit");
+                }
+                zeroFillBudget -= missing;
                 m_TruncatedSections = true;
                 data.resize(static_cast<std::size_t>(extent), 0);
                 if (begin < m_Bytes.size()) {
@@ -434,6 +457,10 @@ bool PeImage::RemoveSection(std::string_view name) {
                                        });
     if (iterator == m_Sections.end()) {
         return false;
+    }
+    if (!m_ImageLayout && iterator->SizeOfRawData() != 0) {
+        m_RemovedRanges.push_back(
+            RemovedRange{iterator->PointerToRawData(), iterator->SizeOfRawData()});
     }
     m_Sections.erase(iterator);
     m_Modified = true;
@@ -765,6 +792,54 @@ const ClrRuntime& PeImage::Clr() const { return const_cast<PeImage*>(this)->Clr(
 const DelayImports& PeImage::DelayImportDirectory() const { return const_cast<PeImage*>(this)->DelayImportDirectory(); }
 const BoundImports& PeImage::BoundImportDirectory() const { return const_cast<PeImage*>(this)->BoundImportDirectory(); }
 
+CoffSymbolTable& PeImage::SymbolTable() {
+    if (!m_CoffSymbols) {
+        m_CoffSymbols = std::make_unique<CoffSymbolTable>(CoffSymbolTable::Parse(*this));
+    }
+    return *m_CoffSymbols;
+}
+
+const CoffSymbolTable& PeImage::SymbolTable() const {
+    return const_cast<PeImage*>(this)->SymbolTable();
+}
+
+std::string_view ToString(SignatureState state) noexcept {
+    switch (state) {
+    case SignatureState::Unsigned: return "unsigned";
+    case SignatureState::DigestMatches: return "digest matches";
+    case SignatureState::DigestMismatch: return "digest mismatch";
+    case SignatureState::InvalidatedByModification: return "invalidated by modification";
+    }
+    return "unknown";
+}
+
+std::optional<ByteView> PeImage::TryDirectoryBytes(DirectoryIndex index) const {
+    const DataDirectory& directory = Directory(index);
+    if (directory.Address == 0 || directory.Size == 0) {
+        return std::nullopt;
+    }
+    if (index == DirectoryIndex::Security) {
+        if (m_ImageLayout) {
+            return std::nullopt;
+        }
+        if (directory.Address > m_Bytes.size()) {
+            return std::nullopt;
+        }
+        const std::size_t available = m_Bytes.size() - directory.Address;
+        const std::size_t length = std::min<std::size_t>(directory.Size, available);
+        return ByteView(m_Bytes.data() + directory.Address, length);
+    }
+    return TryReadRva(directory.Address, directory.Size);
+}
+
+Bytes PeImage::DirectoryBytes(DirectoryIndex index) const {
+    const std::optional<ByteView> view = TryDirectoryBytes(index);
+    if (!view.has_value()) {
+        return {};
+    }
+    return Bytes(view->begin(), view->end());
+}
+
 namespace {
 
 // Each descriptor created by AddImport owns ILT and IAT arrays with reserve slots so further
@@ -974,6 +1049,28 @@ std::uint32_t PeImage::ComputeChecksum() const {
 
 Bytes PeImage::Serialize(const WriteOptions& options) const { return Build(options).Data; }
 
+Bytes PeImage::MappedImage(const WriteOptions& options) const {
+    const WriteResult written = Build(options);
+    const PeImage file = PeImage::FromBytes(written.Data);
+    Bytes mapped(file.SizeOfImage(), 0);
+    const std::size_t headerLength =
+        std::min<std::size_t>({file.SizeOfHeaders(), written.Data.size(), mapped.size()});
+    if (headerLength != 0) {
+        std::memcpy(mapped.data(), written.Data.data(), headerLength);
+    }
+    for (const Section& section : file.Sections()) {
+        if (section.VirtualAddress() >= mapped.size()) {
+            continue;
+        }
+        const std::size_t available = mapped.size() - section.VirtualAddress();
+        const std::size_t length = std::min<std::size_t>({section.Data().size(), available});
+        if (length != 0) {
+            std::memcpy(mapped.data() + section.VirtualAddress(), section.Data().data(), length);
+        }
+    }
+    return mapped;
+}
+
 WriteResult PeImage::Build(const WriteOptions& options) const { return ImageWriter(*this).Build(options); }
 
 void PeImage::SaveToFile(const std::filesystem::path& path, const WriteOptions& options) const {
@@ -983,6 +1080,60 @@ void PeImage::SaveToFile(const std::filesystem::path& path, const WriteOptions& 
 ValidationReport PeImage::Validate(const ValidationOptions& options) const {
     return wefe::Validate(*this, options);
 }
+
+ValidationReport PeImage::ValidateRebuild(const WriteOptions& options) const {
+    return wefe::ValidateReconstruction(*this, options);
+}
+
+SignatureState PeImage::SignatureStateOf() const {
+    if (!CertificatesTable().Signed()) {
+        return SignatureState::Unsigned;
+    }
+    if (Dirty()) {
+        return SignatureState::InvalidatedByModification;
+    }
+    std::string reason;
+    return VerifyAuthenticodeDigest(*this, &reason) ? SignatureState::DigestMatches
+                                                    : SignatureState::DigestMismatch;
+}
+
+PeImage PeImage::Clone() const {
+    PeImage copy;
+    copy.m_Bytes = m_Bytes;
+    copy.m_ImageLayout = m_ImageLayout;
+    copy.m_Valid = m_Valid;
+    copy.m_Modified = m_Modified;
+    copy.m_TruncatedSections = m_TruncatedSections;
+    copy.m_OverlappingSections = m_OverlappingSections;
+    copy.m_Kind = m_Kind;
+    copy.m_Warnings = m_Warnings;
+    copy.m_PeOffset = m_PeOffset;
+    copy.m_DosHeader = m_DosHeader;
+    copy.m_CoffHeader = m_CoffHeader;
+    copy.m_OptionalHeader = m_OptionalHeader;
+    copy.m_RichHeader = m_RichHeader;
+    copy.m_DosStub = m_DosStub;
+    copy.m_Sections = m_Sections;
+    copy.m_RemovedRanges = m_RemovedRanges;
+    copy.m_Overlay = m_Overlay;
+    copy.m_OverlayOffset = m_OverlayOffset;
+    if (m_Exports) copy.m_Exports = std::make_unique<Exports>(*m_Exports);
+    if (m_Imports) copy.m_Imports = std::make_unique<Imports>(*m_Imports);
+    if (m_Resources) copy.m_Resources = std::make_unique<Resources>(*m_Resources);
+    if (m_Relocations) copy.m_Relocations = std::make_unique<Relocations>(*m_Relocations);
+    if (m_Tls) copy.m_Tls = std::make_unique<TlsDirectory>(*m_Tls);
+    if (m_Exceptions) copy.m_Exceptions = std::make_unique<ExceptionDirectory>(*m_Exceptions);
+    if (m_LoadConfig) copy.m_LoadConfig = std::make_unique<LoadConfigDirectory>(*m_LoadConfig);
+    if (m_Debug) copy.m_Debug = std::make_unique<DebugDirectory>(*m_Debug);
+    if (m_Certificates) copy.m_Certificates = std::make_unique<Certificates>(*m_Certificates);
+    if (m_Clr) copy.m_Clr = std::make_unique<ClrRuntime>(*m_Clr);
+    if (m_DelayImports) copy.m_DelayImports = std::make_unique<DelayImports>(*m_DelayImports);
+    if (m_BoundImports) copy.m_BoundImports = std::make_unique<BoundImports>(*m_BoundImports);
+    if (m_CoffSymbols) copy.m_CoffSymbols = std::make_unique<CoffSymbolTable>(*m_CoffSymbols);
+    return copy;
+}
+
+ImageTransaction PeImage::Transaction() { return ImageTransaction(*this); }
 
 std::string PeImage::Summary() const {
     std::string text;
@@ -996,6 +1147,33 @@ std::string PeImage::Summary() const {
     text += ", entry point " + (EntryPoint() == 0 ? std::string("none") : "0x" + Hex(EntryPoint()));
     text += ", subsystem " + std::string(ToString(m_OptionalHeader.SubsystemType));
     return text;
+}
+
+} // namespace wefe
+
+namespace wefe {
+
+ImageTransaction::ImageTransaction(PeImage& image)
+    : m_Image(&image), m_Snapshot(std::make_unique<PeImage>(image.Clone())) {}
+
+ImageTransaction::~ImageTransaction() {
+    if (m_Snapshot && m_Image != nullptr) {
+        Rollback();
+    }
+}
+
+ImageTransaction::ImageTransaction(ImageTransaction&& other) noexcept
+    : m_Image(other.m_Image), m_Snapshot(std::move(other.m_Snapshot)) {
+    other.m_Image = nullptr;
+}
+
+void ImageTransaction::Commit() noexcept { m_Snapshot.reset(); }
+
+void ImageTransaction::Rollback() {
+    if (m_Snapshot && m_Image != nullptr) {
+        *m_Image = std::move(*m_Snapshot);
+        m_Snapshot.reset();
+    }
 }
 
 } // namespace wefe

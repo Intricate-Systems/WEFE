@@ -8,6 +8,7 @@ set(WEFE_TEST_SOURCES
     test_modification.cpp
     test_validation.cpp
     test_capi.cpp
+    test_extended.cpp
     test_fuzz.cpp)
 
 add_executable(wefe_tests ${WEFE_TEST_SOURCES})

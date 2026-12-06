@@ -30,6 +30,15 @@ std::uint32_t NormalizeAlignment(std::uint32_t value, std::uint32_t fallback, co
     return value;
 }
 
+bool NeedsMetadataSection(const PeImage& image) {
+    return image.ImportDirectory().Modified() || image.ExportDirectory().Modified() ||
+           image.ResourceDirectory().Modified() || image.RelocationDirectory().Modified() ||
+           image.Tls().Modified() || image.Exceptions().Modified() ||
+           image.LoadConfig().Modified() || image.Debug().Modified() ||
+           image.DelayImportDirectory().Modified() || image.BoundImportDirectory().Modified() ||
+           image.Clr().Modified();
+}
+
 struct PendingDirectory {
     DirectoryIndex Index;
     DirectoryBlob Blob;
@@ -81,12 +90,33 @@ WriteResult ImageWriter::Build(const WriteOptions& options) const {
     optional.SectionAlignment = sectionAlignment;
     optional.FileAlignment = fileAlignment;
 
-    const std::uint64_t sectionTableEnd =
-        static_cast<std::uint64_t>(image.SectionTableOffset()) + sections.size() * SectionHeaderSize;
-    const std::uint64_t headerSize =
+    const bool willPublishMetadata = NeedsMetadataSection(image);
+    const std::uint64_t sectionTableEnd = static_cast<std::uint64_t>(image.SectionTableOffset()) +
+                                          (sections.size() + (willPublishMetadata ? 1 : 0)) *
+                                              SectionHeaderSize;
+    std::uint64_t headerSize =
         relayout ? AlignUp<std::uint64_t>(sectionTableEnd, fileAlignment)
                  : AlignUp<std::uint64_t>(
                        std::max<std::uint64_t>(sectionTableEnd, image.SizeOfHeaders()), fileAlignment);
+    if (!relayout && willPublishMetadata) {
+        std::uint64_t firstRawOffset = 0;
+        bool foundRawSection = false;
+        for (const Section& section : sections) {
+            if (section.SizeOfRawData() != 0) {
+                firstRawOffset = foundRawSection
+                                     ? std::min<std::uint64_t>(firstRawOffset,
+                                                               section.PointerToRawData())
+                                     : section.PointerToRawData();
+                foundRawSection = true;
+            }
+        }
+        if (foundRawSection && headerSize > firstRawOffset) {
+            // The extra metadata section header no longer fits in front of the existing section
+            // data, so re-pack instead of writing a section table over raw bytes.
+            relayout = true;
+            headerSize = AlignUp<std::uint64_t>(sectionTableEnd, fileAlignment);
+        }
+    }
 
     const auto padSection = [fileAlignment](Section& section) {
         if (section.Data().size() % fileAlignment != 0) {
@@ -94,9 +124,6 @@ WriteResult ImageWriter::Build(const WriteOptions& options) const {
             padded.resize(
                 static_cast<std::size_t>(AlignUp<std::uint64_t>(padded.size(), fileAlignment)), 0);
             section.SetData(std::move(padded));
-        }
-        if (section.VirtualSize() < section.SizeOfRawData()) {
-            section.SetVirtualSize(section.SizeOfRawData());
         }
     };
 
@@ -183,7 +210,17 @@ WriteResult ImageWriter::Build(const WriteOptions& options) const {
         }
     }
 
-    if (!pending.empty()) {
+    // Edited CLR metadata is not a data directory of its own: the loader finds it through the
+    // CLR header's metadata field, so the rebuilt blob is published and that field is patched.
+    const bool clrModified = image.Clr().Modified();
+    Bytes clrMetadataBlob;
+    Rva clrMetadataRva = 0;
+    std::uint32_t clrMetadataSize = 0;
+    if (clrModified) {
+        clrMetadataBlob = image.Clr().SerializeMetadata();
+    }
+
+    if (!pending.empty() || clrModified) {
         std::string baseName = options.MetadataSectionName.empty() ? ".wefedata"
                                                                   : options.MetadataSectionName;
         if (baseName.size() > MaxSectionNameLength) {
@@ -229,6 +266,12 @@ WriteResult ImageWriter::Build(const WriteOptions& options) const {
             offsets.push_back(cursor);
             cursor += entry.Blob.Size();
         }
+        std::size_t clrOffset = 0;
+        if (clrModified) {
+            cursor = static_cast<std::size_t>(AlignUp<std::uint64_t>(cursor, MetadataBlobAlignment));
+            clrOffset = cursor;
+            cursor += clrMetadataBlob.size();
+        }
         const std::size_t metadataTotal = static_cast<std::size_t>(
             AlignUp<std::uint64_t>(cursor, MetadataBlobAlignment));
 
@@ -258,7 +301,8 @@ WriteResult ImageWriter::Build(const WriteOptions& options) const {
             DataDirectory directory;
             if (!pending[index].Clear) {
                 directory.Address = blobBase;
-                directory.Size = static_cast<std::uint32_t>(serialized.size());
+                directory.Size =
+                    static_cast<std::uint32_t>(pending[index].Blob.DeclaredSize());
             }
             optional.Directories[DirectoryOrdinal(pending[index].Index)] = directory;
 
@@ -268,6 +312,13 @@ WriteResult ImageWriter::Build(const WriteOptions& options) const {
         }
 
         Bytes metadataData(metadataTotal, 0);
+        if (clrModified && !clrMetadataBlob.empty()) {
+            std::memcpy(metadataData.data() + clrOffset, clrMetadataBlob.data(),
+                        clrMetadataBlob.size());
+            result.Notes.push_back("rebuilt clr metadata at rva 0x" +
+                                   Hex(metadataRva + clrOffset) + " (" +
+                                   std::to_string(clrMetadataBlob.size()) + " bytes)");
+        }
         for (std::size_t index = 0; index < pending.size(); ++index) {
             if (!pending[index].Blob.Data.empty()) {
                 std::memcpy(metadataData.data() + offsets[index], pending[index].Blob.Data.data(),
@@ -284,6 +335,8 @@ WriteResult ImageWriter::Build(const WriteOptions& options) const {
         metadataData.resize(
             static_cast<std::size_t>(AlignUp<std::uint64_t>(metadataData.size(), fileAlignment)), 0);
         metadata.SetData(std::move(metadataData));
+        clrMetadataRva = static_cast<Rva>(metadataRva + clrOffset);
+        clrMetadataSize = static_cast<std::uint32_t>(clrMetadataBlob.size());
         sections.push_back(std::move(metadata));
         result.Notes.push_back("published rebuilt directories in section '" + name + "' at rva 0x" +
                                Hex(metadataRva));
@@ -325,7 +378,28 @@ WriteResult ImageWriter::Build(const WriteOptions& options) const {
                                      std::max(section.VirtualSize(), section.SizeOfRawData())));
     }
 
-    const std::uint64_t newOverlayOffset = maxRawEnd;
+    std::uint64_t newOverlayOffset = maxRawEnd;
+    if (!image.IsImageLayout() && !relayout) {
+        // Without a relayout the original file tail stays where it was, including the padding
+        // between the last section and the overlay.
+        newOverlayOffset = std::max<std::uint64_t>(newOverlayOffset, image.OverlayOffset());
+    }
+
+    if (coff.PointerToSymbolTable != 0) {
+        if (!options.PreserveOverlay) {
+            coff.PointerToSymbolTable = 0;
+            coff.NumberOfSymbols = 0;
+            result.Discarded.push_back("coff symbol and string tables were dropped with the overlay");
+        } else if (!image.IsImageLayout() &&
+                   image.Coff().PointerToSymbolTable >= image.OverlayOffset() &&
+                   image.Coff().PointerToSymbolTable <= image.RawFile().size()) {
+            const std::uint64_t delta =
+                image.Coff().PointerToSymbolTable - image.OverlayOffset();
+            if (delta < overlay.size()) {
+                coff.PointerToSymbolTable = static_cast<std::uint32_t>(newOverlayOffset + delta);
+            }
+        }
+    }
     Bytes certificateTable;
     if (certificatesModified) {
         certificateTable = certificates.Serialize();
@@ -368,11 +442,28 @@ WriteResult ImageWriter::Build(const WriteOptions& options) const {
     result.Data.assign(static_cast<std::size_t>(totalSize), 0);
 
     if (!image.IsImageLayout()) {
-        const std::uint64_t copyLength = std::min<std::uint64_t>(
-            {static_cast<std::uint64_t>(image.RawFile().size()), headerSize,
-             static_cast<std::uint64_t>(image.SizeOfHeaders())});
+        std::uint64_t preserveEnd =
+            std::min<std::uint64_t>(static_cast<std::uint64_t>(image.RawFile().size()),
+                                    image.OverlayOffset());
+        if (relayout) {
+            preserveEnd = std::min<std::uint64_t>(
+                {static_cast<std::uint64_t>(image.RawFile().size()), headerSize,
+                 static_cast<std::uint64_t>(image.SizeOfHeaders())});
+        }
+        const std::uint64_t copyLength =
+            std::min<std::uint64_t>(preserveEnd, static_cast<std::uint64_t>(result.Data.size()));
         if (copyLength > 0) {
             std::memcpy(result.Data.data(), image.RawFile().data(), static_cast<std::size_t>(copyLength));
+        }
+        if (!relayout && options.ScrubRemovedSections) {
+            for (const RemovedRange& range : image.RemovedRanges()) {
+                if (range.Offset >= result.Data.size()) {
+                    continue;
+                }
+                const std::size_t length = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(range.Size, result.Data.size() - range.Offset));
+                std::memset(result.Data.data() + range.Offset, 0, length);
+            }
         }
     }
 
@@ -411,19 +502,24 @@ WriteResult ImageWriter::Build(const WriteOptions& options) const {
         }
     }
 
-    optional.SizeOfHeaders = static_cast<std::uint32_t>(headerSize);
-    optional.SizeOfCode = sizeOfCode;
-    optional.SizeOfInitializedData = sizeOfInitializedData;
-    optional.SizeOfUninitializedData = sizeOfUninitializedData;
-    optional.SizeOfImage = static_cast<std::uint32_t>(AlignUp<std::uint64_t>(
-        std::max<std::uint64_t>(maxRva, headerSize), sectionAlignment));
-    optional.CheckSum = 0;
+    // Keep the summary fields of an untouched image exactly as they were. Real images do not
+    // always follow the sum-of-sections rule, and a no-op rebuild should not rewrite them.
+    if (image.Dirty() || willPublishMetadata || relayout) {
+        optional.SizeOfHeaders = static_cast<std::uint32_t>(headerSize);
+        optional.SizeOfCode = sizeOfCode;
+        optional.SizeOfInitializedData = sizeOfInitializedData;
+        optional.SizeOfUninitializedData = sizeOfUninitializedData;
+        optional.SizeOfImage = static_cast<std::uint32_t>(AlignUp<std::uint64_t>(
+            std::max<std::uint64_t>(maxRva, headerSize), sectionAlignment));
+    }
+    if (options.RecomputeChecksum) {
+        optional.CheckSum = 0;
+    }
     optional.Directory(DirectoryIndex::Security) = security;
     optional.WriteTo(writer, image.OptionalHeaderOffset());
 
     for (std::size_t index = 0; index < sections.size(); ++index) {
-        SectionHeader header = sections[index].Header();
-        header.VirtualSize = std::max(header.VirtualSize, header.SizeOfRawData);
+        const SectionHeader header = sections[index].Header();
         header.WriteTo(writer, image.SectionTableOffset() + index * SectionHeaderSize);
     }
 
@@ -437,6 +533,53 @@ WriteResult ImageWriter::Build(const WriteOptions& options) const {
                         "section '" + section.Name() + "' does not fit in the output image");
         }
         writer.PutBytes(section.PointerToRawData(), AsBytes(section.Data()));
+    }
+
+    if (clrModified && clrMetadataSize != 0) {
+        // Find the CLR header in the output layout. Sections keep their order, so the original
+        // section that held the header identifies the new address after a relayout.
+        const Rva originalHeaderRva = image.Directory(DirectoryIndex::ClrRuntime).Address;
+        const std::vector<Section> originalSections = image.Sections();
+        Rva headerRva = originalHeaderRva;
+        std::uint64_t headerFileOffset = 0;
+        bool located = false;
+        for (std::size_t index = 0; index < originalSections.size() && index < sections.size();
+             ++index) {
+            const Section& original = originalSections[index];
+            if (originalHeaderRva < original.VirtualAddress() ||
+                originalHeaderRva - original.VirtualAddress() >=
+                    std::max(original.VirtualSize(), original.SizeOfRawData())) {
+                continue;
+            }
+            const std::uint64_t delta = originalHeaderRva - original.VirtualAddress();
+            headerRva = static_cast<Rva>(sections[index].VirtualAddress() + delta);
+            headerFileOffset = sections[index].PointerToRawData() + delta;
+            located = true;
+            break;
+        }
+        if (!located) {
+            for (const Section& section : sections) {
+                if (originalHeaderRva < section.VirtualAddress() ||
+                    originalHeaderRva - section.VirtualAddress() >= section.SizeOfRawData()) {
+                    continue;
+                }
+                headerRva = originalHeaderRva;
+                headerFileOffset = section.PointerToRawData() +
+                                   (originalHeaderRva - section.VirtualAddress());
+                located = true;
+                break;
+            }
+        }
+        if (!located || headerFileOffset + 16 > result.Data.size()) {
+            throw Error(ErrorCode::LayoutConflict,
+                        "cannot locate the clr header to republish the rebuilt metadata");
+        }
+        writer.PutU32(headerFileOffset + 8, clrMetadataRva);
+        writer.PutU32(headerFileOffset + 12, clrMetadataSize);
+        optional.Directories[DirectoryOrdinal(DirectoryIndex::ClrRuntime)].Address = headerRva;
+        optional.WriteTo(writer, image.OptionalHeaderOffset());
+        result.Notes.push_back("patched clr header at rva 0x" + Hex(headerRva) +
+                               " to reference the rebuilt metadata");
     }
 
     if (options.PreserveOverlay) {
@@ -471,6 +614,13 @@ WriteResult ImageWriter::Build(const WriteOptions& options) const {
     if (certificatesModified) {
         result.Notes.push_back(certificateTable.empty() ? "certificate table cleared"
                                                        : "certificate table rebuilt");
+    }
+    if (certificates.Signed()) {
+        result.SignatureInvalidated = image.Dirty();
+        if (result.SignatureInvalidated) {
+            result.Notes.push_back(
+                "the embedded signature no longer covers the written image");
+        }
     }
 
     return result;

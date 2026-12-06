@@ -16,17 +16,24 @@ anything that has to change a binary and still hand back a file Windows will loa
 
 * Reads the DOS and NT headers, every section, the overlay and all 16 data directories.
 * Decodes imports, delay imports, bound imports, exports and forwarders, base relocations,
-  resources, TLS, AMD64 unwind data, load configuration (guard CF/XFG tables, security cookie,
-  EH continuations), debug entries including CodeView and POGO records, the certificate table,
-  the Rich header and CLR metadata.
+  resources, TLS, AMD64 unwind data (including chained records, scope tables and fully decoded
+  MSVC FuncInfo records with unwind maps, try blocks, catch handlers and IP-to-state maps), load configuration (guard CF/XFG tables, address-taken IAT, long-jump targets, EH
+  continuations, SAFESEH metadata, security cookie, enclave configuration, volatile metadata and
+  dynamic value relocations), debug entries including CodeView and POGO records, the certificate
+  table with full Authenticode verification (digest, RSA signature and certificate chain), the Rich
+  header, CLR metadata tables and COFF symbols and strings.
 * Changes those structures: sections, imports, exports, resources, TLS callbacks, relocations,
-  unwind records, guard CF entries, debug entries, certificates and bound imports.
+  unwind records, guard CF and related tables, SAFESEH entries, debug entries, certificates, CLR
+  metadata table rows and heaps, and bound imports. Edits made inside an `ImageTransaction` roll
+  back cleanly when they do not work out.
 * Rebuilds a loadable file. Directories that changed are republished in a new section, the overlay
-  and certificate table are kept, and the checksum is recomputed when asked.
+  and certificate table are kept, the checksum is recomputed when asked, and unmodified gaps and
+  padding are copied through. `ValidateRebuild()` serializes, reparses and validates the result.
 * Instruments existing code: finds code caves, injects sections, redirects the entry point, hooks
   functions, reserves IAT slots, registers unwind and guard data, and exports hook entry points.
 * Validates images and reports what is wrong, with file offsets and RVAs for each finding.
-* Ships a CLI, eleven C++ examples, a C example and a test suite that builds its own sample images.
+* Converts a file to mapped-image layout and parses mapped images back.
+* Ships a CLI, twelve C++ examples, a C example and a test suite that builds its own sample images.
 
 ## Layout
 
@@ -55,11 +62,33 @@ Options:
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `WEFE_BUILD_SHARED` | `OFF` | build the library as a shared library |
-| `WEFE_BUILD_TESTS` | `ON` when top level | build and register `wefe_tests` |
-| `WEFE_BUILD_EXAMPLES` | `OFF` | build the example programs |
-| `WEFE_BUILD_TOOLS` | `OFF` | build the `wefe` CLI |
+| `WEFE_BUILD_TESTS` | `ON` | build and register `wefe_tests` |
+| `WEFE_BUILD_EXAMPLES` | `ON` | build the example programs |
+| `WEFE_BUILD_TOOLS` | `ON` | build the `wefe` CLI |
 | `WEFE_BUILD_FUZZERS` | `OFF` | build the libFuzzer harness (Clang only) |
 | `WEFE_ENABLE_SANITIZERS` | `OFF` | build the library and tests with ASan and UBSan |
+
+## Fuzzing
+
+`WEFE_BUILD_FUZZERS` builds a coverage-guided libFuzzer harness for the parser. It is not part of
+the normal build and the library does not depend on it. The configuration instruments the library
+with `-fsanitize=fuzzer-no-link` and the harness with `-fsanitize=fuzzer`. On Windows, clang-cl links
+the compiler-rt runtime by path and the fuzzer configuration selects the static CRT the runtime was
+built against, so no normal build setting changes. LLVM's compiler-rt must be installed.
+
+```sh
+cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl \
+      -DWEFE_BUILD_FUZZERS=ON -DWEFE_BUILD_TESTS=OFF
+cmake --build build-fuzz --target wefe_fuzz_load
+build-fuzz/fuzz/wefe_fuzz_load.exe -max_total_time=60 fuzz/corpus
+```
+
+The seed corpus is committed under `fuzz/corpus`; `fuzz/generate_corpus.cpp` regenerates it and
+`fuzz/README.md` describes the full workflow.
+
+On Linux and macOS with upstream Clang the harness builds with ASan and UBSan enabled. The
+deterministic mutational fuzzer in the test suite (`wefe_tests fuzz`) remains available for
+toolchains without libFuzzer support.
 
 Installing exports a CMake package:
 
@@ -124,6 +153,7 @@ wefe certs      app.exe
 wefe clr        app.exe
 wefe delay      app.exe
 wefe bound      app.exe
+wefe coff       app.exe
 wefe validate   app.exe
 ```
 
@@ -139,10 +169,14 @@ wefe validate   app.exe
 
 ## Scope
 
-WEFE handles PE32+ images for AMD64. Other machines and 32-bit images are rejected with a typed
-error rather than half-parsed. WEFE does not disassemble code: it moves bytes and keeps the
-metadata in step, so anything that needs to understand instruction boundaries belongs in a
-disassembler of your choice.
+WEFE handles PE32+ images for AMD64. PE32 images are rejected with a typed error; images for other
+machines are parsed with a warning but are not written. WEFE does not disassemble code: it moves
+bytes and keeps the metadata in step, so anything that needs to understand instruction boundaries
+belongs in a disassembler of your choice. Authenticode verification covers the digest binding, the
+RSA PKCS#1 v1.5 signature over the authenticated attributes and the certificate chain up to a
+self-signed root. WEFE ships no trust store: root trust is reported only for anchors the caller
+supplies. Timestamp countersignatures are reported but their authority signature is not validated,
+and SHA-384/SHA-512 signatures are reported as unsupported instead of being accepted.
 
 ## License
 

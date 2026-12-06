@@ -25,6 +25,22 @@ std::string_view ToString(Severity severity) noexcept {
     return "unknown";
 }
 
+std::string_view ToString(DiagnosticKind kind) noexcept {
+    switch (kind) {
+    case DiagnosticKind::Structural: return "structural";
+    case DiagnosticKind::Bounds: return "bounds";
+    case DiagnosticKind::Mapping: return "mapping";
+    case DiagnosticKind::Layout: return "layout";
+    case DiagnosticKind::Directory: return "directory";
+    case DiagnosticKind::Consistency: return "consistency";
+    case DiagnosticKind::Security: return "security";
+    case DiagnosticKind::Unsupported: return "unsupported";
+    case DiagnosticKind::Modification: return "modification";
+    case DiagnosticKind::Reconstruction: return "reconstruction";
+    }
+    return "unknown";
+}
+
 std::string Diagnostic::ToString() const {
     std::string text;
     text += std::string(wefe::ToString(Level));
@@ -65,16 +81,30 @@ std::size_t ValidationReport::ErrorCount() const noexcept { return Count(Severit
 std::size_t ValidationReport::WarningCount() const noexcept { return Count(Severity::Warning); }
 
 void ValidationReport::Add(Severity severity, std::string code, std::string message) {
-    Diagnostics.push_back(Diagnostic{severity, std::move(code), std::move(message), std::nullopt,
-                                     std::nullopt});
+    Diagnostics.push_back(Diagnostic{severity, DiagnosticKind::Structural, std::move(code),
+                                     std::move(message), std::nullopt, std::nullopt});
 }
 
 void ValidationReport::Add(Severity severity, std::string code, std::string message, Rva rva) {
-    Diagnostics.push_back(Diagnostic{severity, std::move(code), std::move(message), rva, std::nullopt});
+    Diagnostics.push_back(Diagnostic{severity, DiagnosticKind::Structural, std::move(code),
+                                     std::move(message), rva, std::nullopt});
 }
 
 void ValidationReport::Add(Severity severity, std::string code, std::string message, FileOffset offset) {
-    Diagnostics.push_back(Diagnostic{severity, std::move(code), std::move(message), std::nullopt, offset});
+    Diagnostics.push_back(Diagnostic{severity, DiagnosticKind::Structural, std::move(code),
+                                     std::move(message), std::nullopt, offset});
+}
+
+void ValidationReport::Add(DiagnosticKind kind, Severity severity, std::string code,
+                           std::string message) {
+    Diagnostics.push_back(Diagnostic{severity, kind, std::move(code), std::move(message),
+                                     std::nullopt, std::nullopt});
+}
+
+void ValidationReport::Add(DiagnosticKind kind, Severity severity, std::string code,
+                           std::string message, Rva rva) {
+    Diagnostics.push_back(
+        Diagnostic{severity, kind, std::move(code), std::move(message), rva, std::nullopt});
 }
 
 std::string ValidationReport::ToString() const {
@@ -141,11 +171,6 @@ ValidationReport Validate(const PeImage& image, const ValidationOptions& options
                    "SizeOfImage 0x" + Hex(image.SizeOfImage()) +
                        " does not cover the last section end 0x" + Hex(image.EndOfSectionsRva()));
     }
-    if (image.IsDll() && HasFlag(image.Coff().Characteristics, FileCharacteristics::ExecutableImage)) {
-        report.Add(Severity::Info, "header.characteristics",
-                   "image is marked both executable and dll");
-    }
-
     // ---- sections ------------------------------------------------------------------------
     if (options.CheckSections) {
         if (image.SectionCount() == 0) {
@@ -428,6 +453,101 @@ ValidationReport Validate(const PeImage& image, const ValidationOptions& options
                 report.Add(Severity::Warning, "clr.consistency", issue);
             }
         }
+
+        if (options.CheckCoffSymbols) {
+            const CoffSymbolTable& symbols = image.SymbolTable();
+            if (symbols.Present() && !symbols.Parsed()) {
+                report.Add(DiagnosticKind::Directory, Severity::Warning, "coff.unparsed",
+                           symbols.Warning().empty() ? "coff symbol table could not be parsed"
+                                                     : symbols.Warning());
+            }
+            for (const std::string& issue : symbols.ConsistencyIssues(image)) {
+                report.Add(DiagnosticKind::Consistency, Severity::Warning, "coff.consistency",
+                           issue);
+            }
+        }
+    }
+
+    // ---- security metadata ---------------------------------------------------------------
+    if (options.CheckSecurityMetadata) {
+        const LoadConfigDirectory& loadConfig = image.LoadConfig();
+        if (loadConfig.Parsed() && loadConfig.SafeSehEnabled()) {
+            if (image.MachineType() != Machine::I386) {
+                report.Add(DiagnosticKind::Security, Severity::Info, "safeseh.architecture",
+                           "SAFESEH metadata is present; it is an x86 mitigation and the AMD64 "
+                           "loader ignores it, so it is not equivalent to control flow guard");
+            }
+            if (loadConfig.SafeSehTable() < image.ImageBase()) {
+                report.Add(DiagnosticKind::Consistency, Severity::Error, "safeseh.table",
+                           "safeseh table address is below the image base");
+            } else {
+                const Rva tableRva =
+                    static_cast<Rva>(loadConfig.SafeSehTable() - image.ImageBase());
+                if (!image.RvaMapped(tableRva)) {
+                    report.Add(DiagnosticKind::Mapping, Severity::Error, "safeseh.table",
+                               "safeseh table is not mapped", tableRva);
+                }
+            }
+            if (!std::is_sorted(loadConfig.SafeSehHandlers().begin(),
+                                loadConfig.SafeSehHandlers().end())) {
+                report.Add(DiagnosticKind::Consistency, Severity::Warning, "safeseh.order",
+                           "safeseh handler table is not sorted");
+            }
+            for (const Rva handler : loadConfig.SafeSehHandlers()) {
+                if (!image.RvaMapped(handler)) {
+                    report.Add(DiagnosticKind::Mapping, Severity::Warning, "safeseh.handler",
+                               "safeseh handler is not mapped", handler);
+                }
+            }
+        }
+
+        const auto checkGuardTable = [&report, &image](const std::vector<Rva>& entries,
+                                                      const char* name) {
+            for (const Rva entry : entries) {
+                if (!image.RvaMapped(entry)) {
+                    report.Add(DiagnosticKind::Mapping, Severity::Warning,
+                               std::string(name) + ".unmapped",
+                               std::string(name) + " entry is not mapped", entry);
+                }
+            }
+            if (!std::is_sorted(entries.begin(), entries.end())) {
+                report.Add(DiagnosticKind::Consistency, Severity::Warning,
+                           std::string(name) + ".order",
+                           std::string(name) + " table is not sorted");
+            }
+        };
+        if (loadConfig.Parsed()) {
+            checkGuardTable(loadConfig.GuardCfFunctions(), "guardcf");
+            checkGuardTable(loadConfig.AddressTakenIatEntries(), "guardiat");
+            checkGuardTable(loadConfig.LongJumpTargets(), "guardlongjump");
+            checkGuardTable(loadConfig.EhContinuations(), "guardehcont");
+            if (HasFlag(loadConfig.GuardFlags(), GuardFlags::XfgEnable) &&
+                loadConfig.GuardXfgCheckFunctionPointer() == 0) {
+                report.Add(DiagnosticKind::Security, Severity::Warning, "guard.xfg",
+                           "xfg is enabled but no xfg check function pointer is present");
+            }
+        }
+
+        if (image.CertificatesTable().Signed()) {
+            switch (image.SignatureStateOf()) {
+            case SignatureState::InvalidatedByModification:
+                report.Add(DiagnosticKind::Security, Severity::Warning, "signature.invalidated",
+                           "the image was modified after signing; the embedded signature no longer "
+                           "covers the current bytes");
+                break;
+            case SignatureState::DigestMismatch:
+                report.Add(DiagnosticKind::Security, Severity::Warning, "signature.digest",
+                           "the authenticode digest does not match the image contents");
+                break;
+            case SignatureState::DigestMatches:
+                report.Add(DiagnosticKind::Security, Severity::Info, "signature.digest",
+                           "the authenticode digest binds the current image; call "
+                           "VerifyAuthenticode for the rsa signature and certificate chain");
+                break;
+            case SignatureState::Unsigned:
+                break;
+            }
+        }
     }
 
     // ---- unwind --------------------------------------------------------------------------
@@ -451,15 +571,10 @@ ValidationReport Validate(const PeImage& image, const ValidationOptions& options
                                "unwind info is not mapped", function.UnwindInfoAddress);
                     continue;
                 }
-                const std::optional<UnwindInfo> info =
-                    exceptions.ParseUnwindInfo(image, function.UnwindInfoAddress);
-                if (!info.has_value()) {
-                    report.Add(Severity::Warning, "unwind.malformed",
-                               "unwind info could not be decoded", function.UnwindInfoAddress);
-                } else if (info->Version != 1 && info->Version != 2) {
-                    report.Add(Severity::Warning, "unwind.version",
-                               "unwind info has an unexpected version",
-                               function.UnwindInfoAddress);
+                for (const std::string& issue :
+                     exceptions.ValidateUnwindInfo(image, function.UnwindInfoAddress)) {
+                    report.Add(DiagnosticKind::Consistency, Severity::Warning,
+                               "unwind.consistency", issue, function.UnwindInfoAddress);
                 }
             }
         }
@@ -486,6 +601,100 @@ ValidationReport Validate(const PeImage& image, const ValidationOptions& options
                    image.OverlayOffset());
     }
 
+    return report;
+}
+
+ValidationReport ValidateReconstruction(const PeImage& image, const WriteOptions& options) {
+    ValidationReport report;
+    if (!image.IsValid()) {
+        report.Add(DiagnosticKind::Reconstruction, Severity::Error, "rebuild.source",
+                   "cannot reconstruct an image that failed to parse");
+        return report;
+    }
+
+    Bytes rebuilt;
+    try {
+        rebuilt = image.Serialize(options);
+    } catch (const Error& error) {
+        report.Add(DiagnosticKind::Reconstruction, Severity::Error, "rebuild.write",
+                   std::string("serialization failed: ") + error.what());
+        return report;
+    }
+    if (rebuilt.empty()) {
+        report.Add(DiagnosticKind::Reconstruction, Severity::Error, "rebuild.empty",
+                   "serialization produced no bytes");
+        return report;
+    }
+
+    PeImage reparsed;
+    try {
+        reparsed = PeImage::FromBytes(rebuilt);
+    } catch (const Error& error) {
+        report.Add(DiagnosticKind::Reconstruction, Severity::Error, "rebuild.parse",
+                   std::string("the rebuilt image does not load: ") + error.what());
+        return report;
+    }
+
+    if (reparsed.SectionCount() < image.SectionCount()) {
+        report.Add(DiagnosticKind::Reconstruction, Severity::Error, "rebuild.sections",
+                   "rebuilt section count " + std::to_string(reparsed.SectionCount()) +
+                       " is smaller than the source " + std::to_string(image.SectionCount()));
+    } else {
+        for (std::size_t index = 0; index < image.SectionCount(); ++index) {
+            if (!IEquals(reparsed.Sections()[index].Name(), image.Sections()[index].Name())) {
+                report.Add(DiagnosticKind::Reconstruction, Severity::Error, "rebuild.sections",
+                           "section order changed: expected '" + image.Sections()[index].Name() +
+                               "' but found '" + reparsed.Sections()[index].Name() + "'");
+            }
+        }
+        // The writer publishes rebuilt directories in an appended metadata section. Additional
+        // sections are expected; missing ones are not.
+        for (std::size_t index = image.SectionCount(); index < reparsed.SectionCount(); ++index) {
+            report.Add(DiagnosticKind::Reconstruction, Severity::Info, "rebuild.metadata",
+                       "reconstruction appended section '" + reparsed.Sections()[index].Name() +
+                           "'");
+        }
+    }
+    if (reparsed.EntryPoint() != image.EntryPoint()) {
+        report.Add(DiagnosticKind::Reconstruction, Severity::Error, "rebuild.entry",
+                   "rebuilt entry point does not match the source");
+    }
+    if (reparsed.ImageBase() != image.ImageBase()) {
+        report.Add(DiagnosticKind::Reconstruction, Severity::Error, "rebuild.image_base",
+                   "rebuilt image base does not match the source");
+    }
+
+    const auto compareCount = [&report](std::size_t rebuiltCount, std::size_t sourceCount,
+                                        const char* name) {
+        if (rebuiltCount != sourceCount) {
+            report.Add(DiagnosticKind::Reconstruction, Severity::Error,
+                       std::string("rebuild.") + name,
+                       std::string(name) + " count changed from " +
+                           std::to_string(sourceCount) + " to " + std::to_string(rebuiltCount));
+        }
+    };
+    compareCount(reparsed.ImportDirectory().SymbolCount(), image.ImportDirectory().SymbolCount(),
+                 "imports");
+    compareCount(reparsed.ExportDirectory().Count(), image.ExportDirectory().Count(), "exports");
+    compareCount(reparsed.RelocationDirectory().Count(), image.RelocationDirectory().Count(),
+                 "relocations");
+    compareCount(reparsed.Tls().Callbacks().size(), image.Tls().Callbacks().size(), "tls");
+    compareCount(reparsed.Exceptions().Count(), image.Exceptions().Count(), "unwind");
+
+    const ValidationReport rebuiltReport = Validate(reparsed);
+    for (const Diagnostic& diagnostic : rebuiltReport.Diagnostics) {
+        Diagnostic copy = diagnostic;
+        copy.Kind = DiagnosticKind::Reconstruction;
+        if (copy.Level == Severity::Error) {
+            copy.Code = "rebuilt." + copy.Code;
+        }
+        report.Diagnostics.push_back(std::move(copy));
+    }
+    if (!report.HasErrors()) {
+        report.Add(DiagnosticKind::Reconstruction, Severity::Info, "rebuild.validated",
+                   "the rebuilt image was reparsed and validated (" +
+                       std::to_string(rebuilt.size()) + " bytes)");
+    }
     return report;
 }
 

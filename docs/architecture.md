@@ -31,6 +31,10 @@ The model keeps the original file bytes for the whole lifetime of the object. Th
 byte-for-byte preservation possible: anything WEFE does not touch is copied from the original file
 rather than regenerated.
 
+COFF symbols and their string table are parsed on demand from those original bytes and are
+read-only. They are preserved rather than regenerated, and the writer adjusts the symbol table
+pointer when the overlay moves.
+
 ## Sections
 
 `wefe::Section` owns its header and its raw data. Edits go through `AppendData`, `Patch`,
@@ -52,6 +56,13 @@ all live in sections created this way, which keeps the original sections untouch
    writer places all blobs in one appended section, then resolves every recorded field for the
    final location of that blob.
 3. Lay out the file: headers, sections, overlay, certificate table, checksum.
+
+The writer copies the original file up to the overlay when the layout is not repacked, so gaps
+between sections and any padding inside the header region survive even though they are not part of
+any section. Removed sections have their old byte ranges scrubbed when
+`WriteOptions::ScrubRemovedSections` is on. If republishing metadata needs one more section header
+and the table would no longer fit before the first section's raw data, the writer repacks the file
+instead of writing headers over section bytes.
 
 The default layout policy is append only. Existing sections keep their file offsets, new sections
 go after the last one, and rebuilt directories go into a new metadata section. That policy is what
@@ -78,6 +89,18 @@ patch, because those bytes do not move.
 
 This is why directories can be rebuilt without a separate linker or a fixed layout pass: the blob
 is position independent until the writer places it.
+
+## Transactions
+
+`PeImage::Transaction()` takes a deep clone of the whole image and returns an `ImageTransaction`.
+Edits continue to happen on the live image. `Commit()` throws the snapshot away; `Rollback()`
+replaces the live image with the snapshot; the destructor rolls back if neither was called, so an
+exception in the middle of a transformation cannot leave a half-edited image behind. The clone is
+the entire model, not a reparse of bytes, so a rollback also restores warnings, parsed directories
+and pending edits exactly as they were.
+
+Only one transaction can be open at a time. A rollback invalidates references to directory objects
+obtained before it, because the objects belong to the replaced model.
 
 ## Instrumentation
 
@@ -108,4 +131,5 @@ converts the same error into a heap allocated `wefe_error` with a numeric code, 
 free function.
 
 No component calls `abort`, `assert` or `exit` on input driven paths. Allocation failures surface
-as `std::bad_alloc`, which the C ABI catches and reports as `ErrorCode::OutOfMemory`.
+as `std::bad_alloc`, which the C ABI catches and reports as `ErrorCode::InternalFailure` with the
+allocation message, rather than letting an exception cross the ABI boundary.

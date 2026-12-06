@@ -17,12 +17,20 @@ option(WEFE_BUILD_SHARED "Build WEFE as a shared library" OFF)
 option(WEFE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(WEFE_ENABLE_SANITIZERS "Enable ASan/UBSan for supported toolchains" OFF)
 
+# The compiler-rt libFuzzer runtime shipped with LLVM on Windows is built against the static
+# MSVC runtime. Match it for fuzzer configurations only; normal builds keep the toolchain default.
+if(WEFE_BUILD_FUZZERS AND MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 set(WEFE_SOURCES
     src/error.cpp
     src/types.cpp
     src/text.cpp
     src/byteio.cpp
+    src/hash.cpp
     src/directories.cpp
+    src/coff.cpp
     src/headers.cpp
     src/section.cpp
     src/image.cpp
@@ -35,6 +43,7 @@ set(WEFE_SOURCES
     src/loadconfig.cpp
     src/debug.cpp
     src/certificates.cpp
+    src/authenticode.cpp
     src/clr.cpp
     src/writer.cpp
     src/validation.cpp
@@ -50,9 +59,11 @@ set(WEFE_PUBLIC_HEADERS
     include/wefe/limits.hpp
     include/wefe/text.hpp
     include/wefe/byteio.hpp
+    include/wefe/hash.hpp
     include/wefe/headers.hpp
     include/wefe/section.hpp
     include/wefe/directories.hpp
+    include/wefe/coff.hpp
     include/wefe/image.hpp
     include/wefe/exports.hpp
     include/wefe/imports.hpp
@@ -63,7 +74,9 @@ set(WEFE_PUBLIC_HEADERS
     include/wefe/loadconfig.hpp
     include/wefe/debug.hpp
     include/wefe/certificates.hpp
+    include/wefe/authenticode.hpp
     include/wefe/clr.hpp
+    include/wefe/transaction.hpp
     include/wefe/x64.hpp
     include/wefe/instrumentation.hpp
     include/wefe/builder.hpp

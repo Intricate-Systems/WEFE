@@ -11,7 +11,6 @@ namespace wefe {
 namespace {
 
 inline constexpr std::string_view InjectionSectionName = ".wefeinj";
-inline constexpr std::size_t TrampolineSize = 12; // mov rax, imm64 ; jmp rax
 inline constexpr std::size_t RelativeJumpSize = 5;
 
 } // namespace

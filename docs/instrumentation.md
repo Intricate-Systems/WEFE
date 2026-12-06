@@ -108,8 +108,13 @@ instrumenter.ExportFunction("WefeHook", stub);
 ```
 
 Guard CF registration adds the RVA to the load configuration function table and keeps the table
-sorted. Exporting the stub makes it reachable from other modules and it appears in the export
-directory like any normal export.
+sorted. If the image already uses multi-byte table entries (the stride comes from `GuardFlags`),
+the new entry gets a zero flag field and the existing flags are preserved. Exporting the stub makes
+it reachable from other modules and it appears in the export directory like any normal export.
+
+Injected code that is a real function needs unwind data, as shown above. If the stub also appears
+in the EH continuation table it has to be registered through `LoadConfigDirectory` directly; the
+instrumenter does not guess continuation semantics for you.
 
 ## Notes and warnings
 

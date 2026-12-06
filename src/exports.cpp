@@ -236,9 +236,6 @@ std::vector<std::string> Exports::ConsistencyIssues() const {
         if (++ordinals[symbol.Ordinal] > 1) {
             issues.push_back("duplicate export ordinal " + std::to_string(symbol.Ordinal));
         }
-        if (symbol.Name.empty()) {
-            issues.push_back("export ordinal " + std::to_string(symbol.Ordinal) + " has no name");
-        }
         if (!symbol.Forwarder && symbol.Address == 0) {
             issues.push_back("export '" + symbol.Name + "' has a null address");
         }

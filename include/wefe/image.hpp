@@ -11,6 +11,7 @@
 #include "wefe/byteio.hpp"
 #include "wefe/certificates.hpp"
 #include "wefe/clr.hpp"
+#include "wefe/coff.hpp"
 #include "wefe/debug.hpp"
 #include "wefe/directories.hpp"
 #include "wefe/error.hpp"
@@ -24,6 +25,7 @@
 #include "wefe/resources.hpp"
 #include "wefe/section.hpp"
 #include "wefe/tls.hpp"
+#include "wefe/transaction.hpp"
 #include "wefe/types.hpp"
 #include "wefe/validation.hpp"
 #include "wefe/writer.hpp"
@@ -33,10 +35,31 @@ namespace wefe {
 struct ImageLoadOptions {
     // Pad section data that extends past the end of the file instead of failing the load.
     bool ZeroFillTruncatedSections = true;
+    // Total number of missing section bytes WEFE will synthesize. A tiny malformed file can claim
+    // gigabytes of raw section data; the load fails with LimitExceeded instead of allocating it.
+    std::uint64_t MaximumZeroFillBytes = 64ull << 20;
     // Accept sections whose virtual or raw ranges overlap; validation reports the overlap.
     bool AllowOverlappingSections = true;
     // Hard cap on the number of sections accepted from untrusted headers.
     std::size_t MaximumSections = limits::MaxSections;
+};
+
+// Whether an embedded Authenticode signature still covers the current image contents. Chain and
+// RSA verification are out of scope; DigestMatches only means the signed digest binds these bytes.
+enum class SignatureState : std::uint8_t {
+    Unsigned,
+    DigestMatches,
+    DigestMismatch,
+    InvalidatedByModification,
+};
+
+[[nodiscard]] std::string_view ToString(SignatureState state) noexcept;
+
+// Raw bytes that belonged to a section removed from a file-layout image. The writer scrubs them
+// when ScrubRemovedSections is enabled so stale data does not survive in the file.
+struct RemovedRange {
+    std::uint64_t Offset = 0;
+    std::uint64_t Size = 0;
 };
 
 class PeImage {
@@ -154,6 +177,12 @@ public:
 
     [[nodiscard]] Bytes& MutableRawFile() noexcept { return m_Bytes; }
 
+    // Raw contents of a data directory. Security holds a file offset; every other directory holds
+    // an RVA. Unrecognised directories are preserved through this view and the original bytes.
+    [[nodiscard]] std::optional<ByteView> TryDirectoryBytes(DirectoryIndex index) const;
+
+    [[nodiscard]] Bytes DirectoryBytes(DirectoryIndex index) const;
+
     // Maximum RVA covered by a section, and maximum raw end offset in the file.
     [[nodiscard]] Rva EndOfSectionsRva() const noexcept;
 
@@ -185,6 +214,10 @@ public:
     Section& AddSection(Section section, std::optional<std::size_t> index);
 
     bool RemoveSection(std::string_view name);
+
+    [[nodiscard]] const std::vector<RemovedRange>& RemovedRanges() const noexcept {
+        return m_RemovedRanges;
+    }
 
     bool RenameSection(std::string_view from, std::string_view to);
 
@@ -252,6 +285,8 @@ public:
     [[nodiscard]] DelayImports& DelayImportDirectory();
     [[nodiscard]] BoundImports& BoundImportDirectory();
 
+    [[nodiscard]] CoffSymbolTable& SymbolTable();
+
     [[nodiscard]] const Exports& ExportDirectory() const;
     [[nodiscard]] const Imports& ImportDirectory() const;
     [[nodiscard]] const Resources& ResourceDirectory() const;
@@ -264,6 +299,8 @@ public:
     [[nodiscard]] const ClrRuntime& Clr() const;
     [[nodiscard]] const DelayImports& DelayImportDirectory() const;
     [[nodiscard]] const BoundImports& BoundImportDirectory() const;
+
+    [[nodiscard]] const CoffSymbolTable& SymbolTable() const;
 
     // ---- modification --------------------------------------------------------------------
 
@@ -299,6 +336,10 @@ public:
 
     [[nodiscard]] Bytes Serialize(const WriteOptions& options = {}) const;
 
+    // Serializes the image and then lays it out as the loader would map it (sections at their
+    // RVAs). The result can be parsed with FromMappedImage.
+    [[nodiscard]] Bytes MappedImage(const WriteOptions& options = {}) const;
+
     [[nodiscard]] WriteResult Build(const WriteOptions& options = {}) const;
 
     void SaveToFile(const std::filesystem::path& path, const WriteOptions& options = {}) const;
@@ -306,6 +347,17 @@ public:
     // ---- validation ----------------------------------------------------------------------
 
     [[nodiscard]] ValidationReport Validate(const ValidationOptions& options = {}) const;
+
+    // Serializes the image, parses the result again and validates it. Reconstruction is only
+    // reported as sound when the rebuilt image loads and its layout matches the source.
+    [[nodiscard]] ValidationReport ValidateRebuild(const WriteOptions& options = {}) const;
+
+    [[nodiscard]] SignatureState SignatureStateOf() const;
+
+    // Deep copy used by ImageTransaction.
+    [[nodiscard]] PeImage Clone() const;
+
+    [[nodiscard]] ImageTransaction Transaction();
 
     [[nodiscard]] std::uint32_t ComputeChecksum() const;
 
@@ -343,6 +395,7 @@ private:
     RichHeader m_RichHeader;
     Bytes m_DosStub;
     std::vector<Section> m_Sections;
+    std::vector<RemovedRange> m_RemovedRanges;
     Bytes m_Overlay;
     std::uint64_t m_OverlayOffset = 0;
 
@@ -358,6 +411,7 @@ private:
     mutable std::unique_ptr<ClrRuntime> m_Clr;
     mutable std::unique_ptr<DelayImports> m_DelayImports;
     mutable std::unique_ptr<BoundImports> m_BoundImports;
+    mutable std::unique_ptr<CoffSymbolTable> m_CoffSymbols;
 };
 
 } // namespace wefe

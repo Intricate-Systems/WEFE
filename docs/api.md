@@ -16,6 +16,7 @@ wefe::PeImage image = wefe::PeImage::FromMappedImage(mapped, size, base); // loa
 ```cpp
 wefe::ImageLoadOptions options;
 options.ZeroFillTruncatedSections = true;   // pad a short file and warn instead of failing
+options.MaximumZeroFillBytes = 16 << 20;    // refuse to synthesize more than 16 MiB in total
 options.AllowOverlappingSections = true;    // accept overlaps, validation reports them
 options.MaximumSections = 96;               // hard cap for untrusted headers
 ```
@@ -42,8 +43,14 @@ image.FindSection(".text");      // Section* or nullptr
 image.FindSectionByRva(rva);
 image.Directory(wefe::DirectoryIndex::Import);
 image.DirectoryStateOf(wefe::DirectoryIndex::Tls);
+image.TryDirectoryBytes(wefe::DirectoryIndex::GlobalPtr);   // std::optional<ByteView>
 image.Summary();
 ```
+
+`DirectoryBytes` returns an owned copy of a directory's original bytes whether or not WEFE
+understands the structure. Directories that WEFE parses but does not regenerate (the IAT, the
+global pointer directory, an unknown architecture entry) can be inspected that way without losing
+their contents.
 
 Reads are bounds checked and use RVAs:
 
@@ -83,11 +90,58 @@ The other directories work the same way:
 | `ResourceDirectory()` | `Resources` | three level tree, `Find`, `Set`, `Remove`, `Enumerate` |
 | `RelocationDirectory()` | `Relocations` | blocks, `Add`, `Remove`, `Find`, in-memory `Apply` |
 | `Tls()` | `TlsDirectory` | callbacks, template, index, `AddCallback` |
-| `Exceptions()` | `ExceptionDirectory` | runtime functions, `UnwindFor`, `AddLeafFunction`, `AddFunction` |
-| `LoadConfig()` | `LoadConfigDirectory` | guard tables, security cookie, `TrailingBytes` |
+| `Exceptions()` | `ExceptionDirectory` | runtime functions, `UnwindFor`, `UnwindChain`, `ValidateUnwindInfo`, `ParseFuncInfo`, `AddLeafFunction`, `AddFunction`, `SetFunctionRange`, handler kind, `FuncInfoRecord`, scope records |
+| `LoadConfig()` | `LoadConfigDirectory` | guard CF/XFG/EH tables, SAFESEH, security cookie, code integrity, `TrailingBytes`, `ConsistencyIssues` |
 | `Debug()` | `DebugDirectory` | CodeView, POGO, `Add`, `Remove` |
 | `CertificatesTable()` | `Certificates` | `WIN_CERTIFICATE` chain, `Add`, `Remove`, `Clear` |
-| `Clr()` | `ClrRuntime` | header, streams, table row counts, heaps, module name |
+| `Clr()` | `ClrRuntime` | header, streams, decoded tables, heaps, module name, heap and table editing, `SerializeMetadata` |
+| `SymbolTable()` | `CoffSymbolTable` | COFF symbols, auxiliary records, long names, string table |
+
+## Security metadata
+
+```cpp
+wefe::LoadConfigDirectory& config = image.LoadConfig();
+config.SetGuardFlags(config.GuardFlags() | wefe::Raw(wefe::GuardFlags::CfInstrumented) |
+                     wefe::Raw(wefe::GuardFlags::CfFunctionTablePresent));
+config.SetSecurityCookie(image.ImageBase() + 0x3000);
+config.AddGuardCfFunction(rva);
+config.SetGuardCfFunctionFlags(rva, 1);                  // IMAGE_GUARD_CF_FUNCTION_TABLE entry
+config.AddAddressTakenIatEntry(iatRva);
+config.AddLongJumpTarget(rva);
+config.AddEhContinuation(rva);
+
+const std::uint32_t stride = config.GuardFunctionTableStride(); // 4, or 8 with entry flags
+for (wefe::Rva entry : config.GuardCfFunctions()) { (void)entry; }
+
+// Read-only auxiliary structures reached through load config pointers.
+const wefe::EnclaveConfiguration& enclave = config.EnclaveConfig();
+const wefe::VolatileMetadata& volatileMetadata = config.VolatileMetadataInfo();
+const wefe::DynamicValueRelocationTable& dynamicRelocations = config.DynamicRelocations();
+
+// SAFESEH is an x86 mechanism. WEFE reads, preserves, validates and can edit the table when it is
+// present, and does not describe it as an AMD64 mitigation.
+const bool hasSafeSeh = config.SafeSehEnabled();
+for (wefe::Rva handler : config.SafeSehHandlers()) { (void)handler; }
+```
+
+Every guard table has a count, a table RVA and the entry stride derived from `GuardFlags`; all guard
+tables in one image share that stride. The serializer keeps the counts, table pointers and presence
+bits in step with the entries, writes the stride-appropriate trailing bytes, and only rewrites the
+tables that were actually edited so untouched bytes survive.
+
+## COFF symbols
+
+```cpp
+const wefe::CoffSymbolTable& symbols = image.SymbolTable();
+for (const wefe::CoffSymbol& symbol : symbols.Symbols()) {
+    std::printf("%s section %d value 0x%x\n", symbol.Name.c_str(), symbol.SectionNumber,
+                symbol.Value);
+}
+for (const std::string& name : symbols.Strings()) { (void)name; }
+```
+
+The symbol and string tables are parsed read-only and preserved. If the overlay moves, the writer
+remaps `PointerToSymbolTable`; WEFE does not synthesize new COFF symbols.
 
 ## CLR metadata
 
@@ -101,7 +155,48 @@ if (clr.Parsed()) {
 ```
 
 `String`, `Blob`, `UserString` and `Guid` take the offsets and indexes as they are stored in table
-rows, so they pair with a metadata reader of your own.
+rows, so they pair with a metadata reader of your own. Every table with a schema is decoded into
+`Tables()`, and `ColumnWidth` reports the width the current row counts imply.
+
+```cpp
+wefe::ClrRuntime& clr = image.Clr();
+if (clr.SetModuleName("Renamed.Module")) {
+    const wefe::Bytes metadata = clr.SerializeMetadata();   // rebuilt root and streams
+    (void)metadata;
+    // The writer publishes it and patches the CLR header's metadata RVA and size.
+    const wefe::Bytes output = image.Serialize();
+}
+
+const wefe::ClrTable* typeDefs = clr.FindTable(0x02);
+if (typeDefs != nullptr) {
+    for (const std::vector<std::uint32_t>& row : typeDefs->Rows) {
+        (void)clr.String(row[1]);   // TypeDef name index
+    }
+}
+```
+
+`SetCell`, `AddRow`, `AddString`, `AddBlob` and `AddGuid` edit the model. `SerializeMetadata`
+throws when a table has rows but no schema, so a partly understood table is never written back.
+
+## Authenticode
+
+```cpp
+wefe::AuthenticodeVerifyOptions options;
+options.TrustedRoots.push_back(rootDer);            // optional DER trust anchor
+const wefe::AuthenticodeVerification result = wefe::VerifyAuthenticode(image, options);
+
+result.DigestMatches;      // stored digest covers these bytes
+result.SignatureVerified;  // RSA PKCS#1 v1.5 over the authenticated attributes
+result.ChainVerified;      // every certificate links to a self-signed root
+result.RootTrusted;        // the root matched a caller supplied anchor or thumbprint
+for (const wefe::AuthenticodeCertificateInfo& certificate : result.Chain) {
+    (void)certificate.Subject;
+}
+```
+
+WEFE has no trust store, so root trust is decided by the caller. Timestamp countersignatures are
+reported through `TimestampPresent` but their authority signature is not checked. SHA-384 and
+SHA-512 signatures are reported as unsupported rather than accepted.
 
 ## Sections
 
@@ -160,6 +255,44 @@ if (result.RelaidOut) {
 image.SaveToFile("out.exe", options);   // shorthand for Build plus a file write
 ```
 
+## Transactions
+
+```cpp
+wefe::ImageTransaction transaction = image.Transaction(); // deep snapshot
+
+image.AddSection(wefe::Section(".probe", wefe::SectionCharacteristics::InitializedData));
+image.LoadConfig().AddGuardCfFunction(rva);
+
+if (!image.ValidateRebuild().Ok()) {
+    transaction.Rollback();   // destructor does this too if neither call happened
+} else {
+    transaction.Commit();
+}
+```
+
+Only one transaction is live at a time. `Commit` releases the snapshot, `Rollback` restores the
+image that existed when `Transaction()` was called, and the destructor rolls back when neither was
+called. The snapshot is a deep clone, so directory objects held across the transaction must be
+obtained again after a rollback.
+
+## Mapped images and signature state
+
+```cpp
+wefe::Bytes mapped = image.MappedImage();        // file layout expanded to image layout
+wefe::PeImage loaded = wefe::PeImage::FromMappedImage(mapped, 0x140000000);
+
+switch (image.SignatureStateOf()) {
+case wefe::SignatureState::Unsigned: break;
+case wefe::SignatureState::DigestMatches: break;
+case wefe::SignatureState::DigestMismatch: break;
+case wefe::SignatureState::InvalidatedByModification: break; // image has unsaved edits
+}
+```
+
+Mapped output keeps section gaps zero filled and applies section alignment. `SignatureState` is
+reported separately from structural validation: an image can be structurally valid and still carry
+a signature that no longer covers its bytes.
+
 `WriteResult::Discarded` lists anything that was dropped, for example an overlay when
 `PreserveOverlay` is false. `WriteResult::Notes` explains what the writer did, including which
 directories it republished and where.
@@ -177,6 +310,15 @@ if (!report.Ok()) {
 
 `ValidationOptions` lets you skip parts you do not need, for example `CheckChecksum = false` while
 you are building a file and will compute the checksum later.
+
+Each diagnostic carries a `DiagnosticKind` that names the layer it came from: `Structural`,
+`Bounds`, `Mapping`, `Layout`, `Directory`, `Consistency`, `Security`, `Unsupported`,
+`Modification` or `Reconstruction`. `Severity` is independent, so an `Unsupported` finding can be an
+`Info` while a malformed header is an `Error`, and a `Modification` finding names unsafe edits
+specifically.
+
+`image.ValidateRebuild()` runs `Build`, reparses the produced bytes and validates them, which is the
+check to use before accepting a transformation.
 
 ## Instrumentation
 

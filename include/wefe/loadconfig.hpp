@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -17,6 +19,76 @@ struct CodeIntegrity {
     std::uint16_t Catalog = 0;
     std::uint32_t CatalogOffset = 0;
     std::uint32_t Reserved = 0;
+};
+
+// IMAGE_ENCLAVE_IMPORT64: identities of the images an enclave may import from.
+struct EnclaveImport {
+    std::uint32_t MatchType = 0;
+    std::uint32_t MinimumSecurityVersion = 0;
+    std::array<std::uint8_t, 32> UniqueOrAuthorId{};
+    std::array<std::uint8_t, 16> FamilyId{};
+    std::array<std::uint8_t, 16> ImageId{};
+    Rva ImportName = 0;
+    std::uint32_t Reserved = 0;
+};
+
+// IMAGE_ENCLAVE_CONFIG64, reached through EnclaveConfigurationPointer.
+struct EnclaveConfiguration {
+    bool Present = false;
+    bool Parsed = false;
+    std::string Warning;
+    std::uint32_t Size = 0;
+    std::uint32_t MinimumRequiredConfigSize = 0;
+    std::uint32_t PolicyFlags = 0;
+    std::uint32_t NumberOfImports = 0;
+    Rva ImportList = 0;
+    std::uint32_t ImportEntrySize = 0;
+    std::array<std::uint8_t, 16> FamilyId{};
+    std::array<std::uint8_t, 16> ImageId{};
+    std::uint32_t ImageVersion = 0;
+    std::uint32_t SecurityVersion = 0;
+    std::uint64_t EnclaveSize = 0;
+    std::uint32_t NumberOfThreads = 0;
+    std::uint32_t EnclaveFlags = 0;
+    std::vector<EnclaveImport> Imports;
+};
+
+struct VolatileRange {
+    Rva Address = 0;
+    std::uint32_t Size = 0;
+
+    friend bool operator==(const VolatileRange&, const VolatileRange&) = default;
+};
+
+// IMAGE_VOLATILE_METADATA, reached through VolatileMetadataPointer.
+struct VolatileMetadata {
+    bool Present = false;
+    bool Parsed = false;
+    std::string Warning;
+    std::uint32_t Size = 0;
+    std::uint16_t MinimumVersion = 0;
+    std::uint16_t MaximumVersion = 0;
+    Rva AccessTableRva = 0;
+    std::uint32_t AccessTableSize = 0;
+    Rva InfoRangeTableRva = 0;
+    std::uint32_t InfoRangeTableSize = 0;
+    std::vector<Rva> AccessTable;
+    std::vector<VolatileRange> InfoRanges;
+};
+
+struct DynamicRelocationBlock {
+    std::uint64_t Symbol = 0;
+    Bytes Fixups;
+};
+
+// IMAGE_DYNAMIC_RELOCATION_TABLE (DVRT, retpoline metadata) header and its v1 blocks.
+struct DynamicValueRelocationTable {
+    bool Present = false;
+    bool Parsed = false;
+    std::string Warning;
+    std::uint32_t Version = 0;
+    std::uint32_t Size = 0;
+    std::vector<DynamicRelocationBlock> Blocks;
 };
 
 class LoadConfigDirectory {
@@ -36,7 +108,8 @@ public:
     [[nodiscard]] const std::string& Warning() const noexcept { return m_Status.Warning; }
 
     // Number of structure bytes the image advertises (used to detect partial load configs).
-    [[nodiscard]] std::uint32_t StructureSize() const noexcept { return m_Size; }
+    // A load config synthesized by an edit reports the canonical structure size.
+    [[nodiscard]] std::uint32_t StructureSize() const noexcept;
 
     [[nodiscard]] std::uint32_t TimeDateStamp() const noexcept { return m_TimeDateStamp; }
 
@@ -47,6 +120,34 @@ public:
     [[nodiscard]] Va SecurityCookie() const noexcept { return m_SecurityCookie; }
 
     [[nodiscard]] std::optional<Rva> SecurityCookieRva(Va imageBase) const noexcept;
+
+    void SetSecurityCookie(Va cookie) noexcept {
+        m_SecurityCookie = cookie;
+        MarkModified();
+    }
+
+    // SAFESEH is x86-only metadata. On PE32+ AMD64 images these fields are structurally present
+    // but unused by the loader; WEFE parses, preserves and validates them without pretending they
+    // provide an AMD64 mitigation.
+    [[nodiscard]] Va SafeSehTable() const noexcept { return m_SEHandlerTable; }
+
+    [[nodiscard]] std::uint64_t SafeSehCount() const noexcept {
+        return m_SafeSehModified ? m_SafeSehHandlers.size() : m_SEHandlerCount;
+    }
+
+    [[nodiscard]] bool SafeSehEnabled() const noexcept {
+        if (m_SafeSehModified) {
+            return !m_SafeSehHandlers.empty();
+        }
+        return m_SEHandlerTable != 0 && m_SEHandlerCount != 0;
+    }
+
+    // Handler RVAs decoded from the SAFESEH table when the table could be read.
+    [[nodiscard]] const std::vector<Rva>& SafeSehHandlers() const noexcept { return m_SafeSehHandlers; }
+
+    void AddSafeSehHandler(Rva rva);
+
+    bool RemoveSafeSehHandler(Rva rva);
 
     [[nodiscard]] std::uint32_t GuardFlags() const noexcept { return m_GuardFlags; }
 
@@ -61,6 +162,12 @@ public:
     [[nodiscard]] std::uint64_t GuardCFFunctionCount() const noexcept { return m_GuardCFFunctionCount; }
 
     [[nodiscard]] const std::vector<Rva>& GuardCfFunctions() const noexcept { return m_GuardCfFunctions; }
+
+    // Flag bytes stored after each guard function RVA when the table uses multi-byte entries.
+    // Zero for the common four-byte layout.
+    [[nodiscard]] const std::vector<std::uint32_t>& GuardCfFunctionFlags() const noexcept {
+        return m_GuardCfFunctionFlags;
+    }
 
     [[nodiscard]] const std::vector<Rva>& AddressTakenIatEntries() const noexcept {
         return m_AddressTakenIatEntries;
@@ -90,20 +197,45 @@ public:
 
     [[nodiscard]] Va GuardMemcpyFunctionPointer() const noexcept { return m_GuardMemcpyFunctionPointer; }
 
+    // Latest field in the 0x148 revision of IMAGE_LOAD_CONFIG_DIRECTORY64.
+    [[nodiscard]] Va UmaFunctionPointers() const noexcept { return m_UmaFunctionPointers; }
+
+    [[nodiscard]] const EnclaveConfiguration& EnclaveConfig() const noexcept { return m_Enclave; }
+
+    [[nodiscard]] const VolatileMetadata& VolatileMetadataInfo() const noexcept {
+        return m_VolatileMetadata;
+    }
+
+    [[nodiscard]] const DynamicValueRelocationTable& DynamicRelocations() const noexcept {
+        return m_DynamicRelocations;
+    }
+
     // Prefers the table size mask when the image uses multi-byte guard table entries.
     [[nodiscard]] std::uint32_t GuardFunctionTableStride() const noexcept;
 
     void AddGuardCfFunction(Rva rva);
 
+    void SetGuardCfFunctionFlags(Rva rva, std::uint32_t flags);
+
     bool RemoveGuardCfFunction(Rva rva);
 
     void AddAddressTakenIatEntry(Rva rva);
 
+    bool RemoveAddressTakenIatEntry(Rva rva);
+
     void AddLongJumpTarget(Rva rva);
+
+    bool RemoveLongJumpTarget(Rva rva);
 
     void AddEhContinuation(Rva rva);
 
+    bool RemoveEhContinuation(Rva rva);
+
     void SetGuardFlags(std::uint32_t flags);
+
+    void SetGuardFunctionPointers(Va checkFunction, Va dispatchFunction);
+
+    void SetCodeIntegrity(const CodeIntegrity& integrity);
 
     void MarkModified();
 
@@ -111,8 +243,9 @@ public:
 
     [[nodiscard]] std::vector<std::string> ConsistencyIssues() const;
 
-    // Bytes the image stored after the fields WEFE understands. They are carried through
-    // serialization untouched so newer structure revisions survive a rebuild.
+    // Bytes the image stored after the fields WEFE understands (after UmaFunctionPointers when
+    // the 0x148 revision is present). They are carried through serialization untouched so newer
+    // structure revisions survive a rebuild.
     [[nodiscard]] const Bytes& TrailingBytes() const noexcept { return m_Trailing; }
 
     [[nodiscard]] static constexpr std::uint32_t KnownStructureSize() noexcept { return 0x140; }
@@ -168,11 +301,26 @@ private:
     Va m_GuardXfgTableDispatchFunctionPointer = 0;
     Va m_CastGuardOsDeterminedFailureMode = 0;
     Va m_GuardMemcpyFunctionPointer = 0;
+    Va m_UmaFunctionPointers = 0;
+
+    std::uint32_t m_TrailingOffset = KnownStructureSize();
+
+    EnclaveConfiguration m_Enclave;
+    VolatileMetadata m_VolatileMetadata;
+    DynamicValueRelocationTable m_DynamicRelocations;
 
     std::vector<Rva> m_GuardCfFunctions;
+    std::vector<std::uint32_t> m_GuardCfFunctionFlags;
+    std::map<Rva, std::uint32_t> m_AddressTakenIatEntryFlags;
+    std::map<Rva, std::uint32_t> m_LongJumpTargetFlags;
+    std::map<Rva, std::uint32_t> m_EhContinuationFlags;
     std::vector<Rva> m_AddressTakenIatEntries;
     std::vector<Rva> m_LongJumpTargets;
     std::vector<Rva> m_EhContinuations;
+    std::vector<Rva> m_SafeSehHandlers;
+    bool m_SafeSehModified = false;
+    bool m_GuardCfTouched = false;
+    bool m_GuardAuxTouched = false;
     Bytes m_Trailing;
 };
 

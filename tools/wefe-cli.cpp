@@ -1,7 +1,11 @@
 // wefe - command line front end for the WEFE library.
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,9 +34,11 @@ void PrintUsage() {
         "  loadconfig  load configuration, security cookie and guard tables\n"
         "  debug       debug directory entries and codeview records\n"
         "  certs       certificate table and authenticode digest\n"
+        "  verify      authenticode digest, rsa signature and certificate chain\n"
         "  clr         clr runtime header, metadata streams and module\n"
         "  delay       delay load import descriptors\n"
         "  bound       bound import descriptors\n"
+        "  coff        coff symbol and string tables\n"
         "  validate    run the validation suite\n"
         "\n"
         "options:\n"
@@ -203,7 +209,7 @@ void PrintTls(const PeImage& image) {
     }
 }
 
-void PrintUnwind(const PeImage& image) {
+void PrintUnwind(const PeImage& image, std::optional<Rva> filter) {
     const ExceptionDirectory& exceptions = image.Exceptions();
     if (!exceptions.Present()) {
         std::printf("no exception directory\n");
@@ -212,7 +218,11 @@ void PrintUnwind(const PeImage& image) {
     std::printf("%zu runtime function(s)\n\n", exceptions.Count());
     std::size_t printed = 0;
     for (const RuntimeFunction& function : exceptions.Functions()) {
-        if (printed++ >= 64) {
+        if (filter.has_value() && function.BeginAddress != *filter &&
+            function.UnwindInfoAddress != *filter) {
+            continue;
+        }
+        if (++printed > 64) {
             std::printf("... (%zu more)\n", exceptions.Count() - 64);
             break;
         }
@@ -231,14 +241,60 @@ void PrintUnwind(const PeImage& image) {
                         std::string(wefe::ToString(code.Opcode)).c_str(), code.OpInfo);
         }
         if (info->Chained()) {
-            std::printf("    chained to 0x%s\n", Hex(info->ChainedFunction->BeginAddress).c_str());
+            if (info->ChainedFunction.has_value()) {
+                std::printf("    chained to 0x%s (unwind 0x%s)\n",
+                            Hex(info->ChainedFunction->BeginAddress).c_str(),
+                            Hex(info->ChainedFunction->UnwindInfoAddress).c_str());
+            }
         }
         if (info->HasExceptionHandler()) {
-            std::printf("    handler rva 0x%s", Hex(info->HandlerRva).c_str());
+            std::printf("    handler rva 0x%s (%s)", Hex(info->HandlerRva).c_str(),
+                        std::string(wefe::ToString(info->HandlerKind)).c_str());
             if (!info->Scopes.empty()) {
                 std::printf(", %zu scope records", info->Scopes.size());
             }
+            if (info->FuncInfoRecord.has_value()) {
+                std::printf(", %zu try blocks", info->FuncInfoRecord->TryBlocks.size());
+            }
             std::printf("\n");
+            for (const ScopeTableEntry& scope : info->Scopes) {
+                std::printf("      scope 0x%s - 0x%s handler 0x%s jump 0x%s\n",
+                            Hex(scope.BeginAddress).c_str(), Hex(scope.EndAddress).c_str(),
+                            Hex(scope.HandlerAddress).c_str(), Hex(scope.JumpTarget).c_str());
+            }
+            if (info->FuncInfoRecord.has_value()) {
+                const MsvcFuncInfo& funcInfo = *info->FuncInfoRecord;
+                std::printf("      funcinfo 0x%s magic 0x%s max state %d",
+                            Hex(funcInfo.FunctionRva).c_str(), Hex(funcInfo.Magic).c_str(),
+                            static_cast<int>(funcInfo.MaxState));
+                if (funcInfo.ESTypeList != 0) {
+                    std::printf(", type list 0x%s", Hex(funcInfo.ESTypeList).c_str());
+                }
+                if (funcInfo.EHFlags != 0) {
+                    std::printf(", eh flags 0x%s", Hex(funcInfo.EHFlags, 2).c_str());
+                }
+                std::printf("\n");
+                std::printf("      %zu unwind map entries, %zu ip to state entries\n",
+                            funcInfo.UnwindMap.size(), funcInfo.IpToStateMap.size());
+                for (const MsvcTryBlock& block : funcInfo.TryBlocks) {
+                    std::printf("      try states %d-%d, catches up to %d\n",
+                                static_cast<int>(block.TryLow), static_cast<int>(block.TryHigh),
+                                static_cast<int>(block.CatchHigh));
+                    for (const MsvcHandler& handler : block.Handlers) {
+                        std::printf("        catch handler 0x%s type 0x%s adjectives 0x%s object 0x%s\n",
+                                    Hex(handler.HandlerRva).c_str(), Hex(handler.TypeRva).c_str(),
+                                    Hex(handler.Adjectives, 2).c_str(),
+                                    Hex(static_cast<std::uint32_t>(handler.CatchObjectOffset)).c_str());
+                    }
+                }
+                for (const std::string& issue : funcInfo.Issues) {
+                    std::printf("      funcinfo issue: %s\n", issue.c_str());
+                }
+            }
+        }
+        for (const std::string& issue :
+             exceptions.ValidateUnwindInfo(image, function.UnwindInfoAddress)) {
+            std::printf("    issue: %s\n", issue.c_str());
         }
     }
 }
@@ -254,6 +310,7 @@ void PrintLoadConfig(const PeImage& image) {
     std::printf("guard flags     0x%s\n", Hex(config.GuardFlags()).c_str());
     std::printf("guard cf        %s\n", config.GuardCfEnabled() ? "enabled" : "disabled");
     std::printf("guard cf check  0x%s\n", Hex(config.GuardCfCheckFunctionPointer()).c_str());
+    std::printf("guard cf dispatch 0x%s\n", Hex(config.GuardCfDispatchFunctionPointer()).c_str());
     std::printf("guard cf table  0x%s (%llu entries, stride %u)\n",
                 Hex(config.GuardCFFunctionTable()).c_str(),
                 static_cast<unsigned long long>(config.GuardCFFunctionCount()),
@@ -262,9 +319,35 @@ void PrintLoadConfig(const PeImage& image) {
     std::printf("long jump targets          %zu\n", config.LongJumpTargets().size());
     std::printf("eh continuations           %zu\n", config.EhContinuations().size());
     std::printf("xfg check pointer          0x%s\n", Hex(config.GuardXfgCheckFunctionPointer()).c_str());
-    std::printf("dynamic value reloc table  0x%s\n", Hex(config.DynamicValueRelocTable()).c_str());
-    std::printf("enclave config pointer     0x%s\n", Hex(config.EnclaveConfigurationPointer()).c_str());
-    std::printf("volatile metadata pointer  0x%s\n", Hex(config.VolatileMetadataPointer()).c_str());
+    std::printf("safeseh table              0x%s (%llu entries, %zu decoded)\n",
+                Hex(config.SafeSehTable()).c_str(),
+                static_cast<unsigned long long>(config.SafeSehCount()),
+                config.SafeSehHandlers().size());
+    std::printf("code integrity flags 0x%s catalog %u offset 0x%s\n",
+                Hex(config.CodeIntegrityInfo().Flags, 4).c_str(),
+                static_cast<unsigned>(config.CodeIntegrityInfo().Catalog),
+                Hex(config.CodeIntegrityInfo().CatalogOffset).c_str());
+    const DynamicValueRelocationTable& dynamicRelocations = config.DynamicRelocations();
+    std::printf("dynamic value reloc table  0x%s", Hex(config.DynamicValueRelocTable()).c_str());
+    if (dynamicRelocations.Present) {
+        std::printf(" (version %u, %zu blocks)", dynamicRelocations.Version,
+                    dynamicRelocations.Blocks.size());
+    }
+    std::printf("\n");
+    const EnclaveConfiguration& enclave = config.EnclaveConfig();
+    std::printf("enclave config pointer     0x%s", Hex(config.EnclaveConfigurationPointer()).c_str());
+    if (enclave.Present) {
+        std::printf(" (%zu imports)", enclave.Imports.size());
+    }
+    std::printf("\n");
+    std::printf("uma function pointers    0x%s\n", Hex(config.UmaFunctionPointers()).c_str());
+    const VolatileMetadata& volatileMetadata = config.VolatileMetadataInfo();
+    std::printf("volatile metadata pointer  0x%s", Hex(config.VolatileMetadataPointer()).c_str());
+    if (volatileMetadata.Present) {
+        std::printf(" (%zu access entries, %zu ranges)", volatileMetadata.AccessTable.size(),
+                    volatileMetadata.InfoRanges.size());
+    }
+    std::printf("\n");
     std::size_t printed = 0;
     for (const Rva function : config.GuardCfFunctions()) {
         if (printed++ >= 32) {
@@ -314,6 +397,14 @@ void PrintCertificates(const PeImage& image) {
     }
     const Bytes digest = ComputeAuthenticodeDigest(image);
     std::printf("authenticode (sha256) %s\n", ToHexString(AsBytes(digest)).c_str());
+    for (const CertificateEntry& entry : certificates.Entries()) {
+        const std::optional<AuthenticodeSignature> stored = ExtractAuthenticodeDigest(entry);
+        if (stored.has_value()) {
+            std::printf("signature digest (%s) %s\n",
+                        stored->Algorithm == DigestAlgorithm::Sha256 ? "sha256" : "sha1",
+                        ToHexString(AsBytes(stored->Digest)).c_str());
+        }
+    }
     if (certificates.Signed()) {
         std::string reason;
         if (VerifyAuthenticodeDigest(image, &reason)) {
@@ -321,6 +412,69 @@ void PrintCertificates(const PeImage& image) {
         } else {
             std::printf("signature digest check failed: %s\n", reason.c_str());
         }
+        std::printf("signature state  %s\n",
+                    std::string(wefe::ToString(image.SignatureStateOf())).c_str());
+    }
+}
+
+void PrintAuthenticode(const PeImage& image, const AuthenticodeVerifyOptions& options) {
+    const AuthenticodeVerification verification = VerifyAuthenticode(image, options);
+    std::printf("signed            %s\n", verification.Signed ? "yes" : "no");
+    if (!verification.Signed) {
+        return;
+    }
+    std::printf("digest matches    %s (%s)\n", verification.DigestMatches ? "yes" : "no",
+                verification.Algorithm == DigestAlgorithm::Sha256 ? "sha256" : "sha1");
+    std::printf("rsa signature     %s\n", verification.SignatureVerified ? "verified" : "failed");
+    std::printf("certificate chain %s\n", verification.ChainVerified ? "verified" : "failed");
+    std::printf("self-signed root  %s\n", verification.RootSelfSigned ? "yes" : "no");
+    std::printf("trusted root      %s\n", verification.RootTrusted ? "yes" : "no trust anchors");
+    if (!verification.SignerSubject.empty()) {
+        std::printf("signer            %s\n", verification.SignerSubject.c_str());
+    }
+    if (!verification.IssuerSubject.empty()) {
+        std::printf("issuer            %s\n", verification.IssuerSubject.c_str());
+    }
+    std::printf("timestamp         %s\n", verification.TimestampPresent ? "present" : "absent");
+    std::printf("result            %s\n", verification.Reason.c_str());
+    for (std::size_t index = 0; index < verification.Chain.size(); ++index) {
+        const AuthenticodeCertificateInfo& certificate = verification.Chain[index];
+        std::printf("  chain %zu         %s\n", index, certificate.Subject.c_str());
+        std::printf("    issuer        %s\n", certificate.Issuer.c_str());
+        std::printf("    serial        %s, public key %u bits%s\n", certificate.SerialNumber.c_str(),
+                    certificate.PublicKeyBits,
+                    certificate.IsCertificateAuthority ? ", ca" : "");
+        std::printf("    sha256        %s\n", ToHexString(AsBytes(certificate.Sha256Thumbprint)).c_str());
+    }
+    for (const std::string& note : verification.Notes) {
+        std::printf("  note: %s\n", note.c_str());
+    }
+}
+
+void PrintCoff(const PeImage& image) {
+    const CoffSymbolTable& symbols = image.SymbolTable();
+    if (!symbols.Present()) {
+        std::printf("no coff symbol table\n");
+        return;
+    }
+    std::printf("symbol table offset 0x%s, %zu symbols, %zu strings\n",
+                Hex(symbols.SymbolTableOffset()).c_str(), symbols.Symbols().size(),
+                symbols.Strings().size());
+    if (!symbols.Parsed()) {
+        std::printf("symbol table is unreadable: %s\n", symbols.Warning().c_str());
+        return;
+    }
+    std::size_t printed = 0;
+    for (const CoffSymbol& symbol : symbols.Symbols()) {
+        if (printed++ >= 64) {
+            std::printf("... (%zu more)\n", symbols.Symbols().size() - 64);
+            break;
+        }
+        std::printf("  %-32s value 0x%s section %d type 0x%s storage %u aux %u\n",
+                    symbol.Name.c_str(), Hex(symbol.Value).c_str(),
+                    static_cast<int>(symbol.SectionNumber), Hex(symbol.Type, 4).c_str(),
+                    static_cast<unsigned>(symbol.StorageClass),
+                    static_cast<unsigned>(symbol.AuxiliaryCount));
     }
 }
 
@@ -389,14 +543,30 @@ void PrintClr(const PeImage& image) {
                     Hex(stream.Offset).c_str(), Hex(stream.Size).c_str());
     }
     if (clr.HasTableStream()) {
-        static constexpr const char* names[] = {"Module", "TypeRef", "TypeDef", "Field",
-                                                "MethodDef", "Param", "InterfaceImpl",
-                                                "MemberRef", "Constant", "CustomAttribute"};
-        for (std::uint8_t table = 0; table < 10; ++table) {
+        std::size_t rowTotal = 0;
+        std::size_t tableCount = 0;
+        for (std::uint8_t table = 0; table < 64; ++table) {
             const std::uint32_t rows = clr.RowCount(table);
-            if (rows != 0) {
-                std::printf("  table %-16s %u rows\n", names[table], rows);
+            if (rows == 0) {
+                continue;
             }
+            ++tableCount;
+            rowTotal += rows;
+            const ClrTableSchema* schema = ClrSchema(table);
+            std::printf("  table %-24s %u rows\n", schema != nullptr ? schema->Name : "?", rows);
+        }
+        std::printf("  %zu tables, %zu rows\n", tableCount, rowTotal);
+        if (const ClrTable* module = clr.FindTable(0); module != nullptr && !module->Rows.empty()) {
+            const Bytes mvid = clr.Guid(module->Rows[0][2]);
+            if (!mvid.empty()) {
+                std::printf("  module mvid      %s\n", ToHexString(AsBytes(mvid)).c_str());
+            }
+        }
+        if (const ClrTable* assembly = clr.FindTable(0x20);
+            assembly != nullptr && !assembly->Rows.empty()) {
+            const auto& row = assembly->Rows[0];
+            std::printf("  assembly         %s %u.%u.%u.%u\n", clr.String(row[7]).c_str(), row[1],
+                        row[2], row[3], row[4]);
         }
     }
 }
@@ -445,19 +615,37 @@ int main(int argc, char** argv) {
         } else if (command == "tls") {
             PrintTls(image);
         } else if (command == "unwind") {
-            PrintUnwind(image);
+            std::optional<Rva> filter;
+            if (argc > 3) {
+                filter = static_cast<Rva>(std::strtoul(argv[3], nullptr, 0));
+            }
+            PrintUnwind(image, filter);
         } else if (command == "loadconfig") {
             PrintLoadConfig(image);
         } else if (command == "debug") {
             PrintDebug(image);
         } else if (command == "certs") {
             PrintCertificates(image);
+        } else if (command == "verify") {
+            AuthenticodeVerifyOptions options;
+            if (argc > 3) {
+                std::ifstream stream(argv[3], std::ios::binary);
+                if (!stream) {
+                    std::fprintf(stderr, "cannot open trust anchor '%s'\n", argv[3]);
+                    return 2;
+                }
+                options.TrustedRoots.emplace_back(std::istreambuf_iterator<char>(stream),
+                                                  std::istreambuf_iterator<char>());
+            }
+            PrintAuthenticode(image, options);
         } else if (command == "clr") {
             PrintClr(image);
         } else if (command == "delay") {
             PrintDelayImports(image);
         } else if (command == "bound") {
             PrintBoundImports(image);
+        } else if (command == "coff") {
+            PrintCoff(image);
         } else if (command == "validate") {
             return RunValidate(image);
         } else {

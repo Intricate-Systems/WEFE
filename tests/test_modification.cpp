@@ -139,6 +139,16 @@ TEST(modification_noop_write_is_byte_identical) {
     EXPECT_TRUE(image.Serialize() == sample);
 }
 
+TEST(build_noop_preserves_summary_and_bytes) {
+    const Bytes sample = test::SampleExecutable();
+    const PeImage image = PeImage::FromBytes(sample);
+    WriteOptions options;
+    options.RecomputeChecksum = false;
+    const WriteResult result = image.Build(options);
+    EXPECT_TRUE(result.Data == sample);
+    EXPECT_FALSE(result.RelaidOut);
+}
+
 TEST(modification_consistency_check_reports_issues) {
     PeImage image = PeImage::FromBytes(test::SampleExecutable());
     Instrumenter instrumenter(image);

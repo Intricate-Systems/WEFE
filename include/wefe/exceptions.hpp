@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -57,9 +58,63 @@ enum class UnwindFlags : std::uint8_t {
     ChainInfo = 0x4,
 };
 
+// The language-specific data that follows an exception handler address. The AMD64 ABI leaves its
+// contents to the handler, so WEFE recognises the two shapes that are documented and preserves
+// everything else byte for byte.
+enum class HandlerDataKind : std::uint8_t {
+    None,
+    CScopeTable,
+    MsvcFuncInfo,
+    Opaque,
+};
+
+[[nodiscard]] std::string_view ToString(HandlerDataKind kind) noexcept;
+
 [[nodiscard]] constexpr bool HasFlag(UnwindFlags value, UnwindFlags flag) noexcept {
     return (static_cast<std::uint8_t>(value) & static_cast<std::uint8_t>(flag)) != 0;
 }
+
+// Decoded MSVC C++ exception data (FuncInfo). AMD64 stores the referenced tables as RVAs.
+struct MsvcUnwindMapEntry {
+    std::int32_t ToState = -1;
+    Rva Action = 0;
+};
+
+// One catch clause. Adjectives bits 0x01-0x08 mark const, volatile, unaligned and reference
+// catches; the remaining bits are compiler private and preserved as read.
+struct MsvcHandler {
+    std::uint32_t Adjectives = 0;
+    // TypeDescriptor RVA, zero for a catch-all clause.
+    Rva TypeRva = 0;
+    std::int32_t CatchObjectOffset = 0;
+    Rva HandlerRva = 0;
+};
+
+struct MsvcTryBlock {
+    std::int32_t TryLow = -1;
+    std::int32_t TryHigh = -1;
+    std::int32_t CatchHigh = -1;
+    std::vector<MsvcHandler> Handlers;
+};
+
+struct MsvcIpToState {
+    Rva Ip = 0;
+    std::int32_t State = -1;
+};
+
+struct MsvcFuncInfo {
+    Rva FunctionRva = 0;
+    std::uint32_t Magic = 0;
+    std::int32_t MaxState = -1;
+    std::vector<MsvcUnwindMapEntry> UnwindMap;
+    std::vector<MsvcTryBlock> TryBlocks;
+    std::vector<MsvcIpToState> IpToStateMap;
+    // Exception specification list (magic 0x19930521 and later).
+    Rva ESTypeList = 0;
+    // Only present in magic 0x19930522 and later.
+    std::uint32_t EHFlags = 0;
+    std::vector<std::string> Issues;
+};
 
 struct UnwindInfo {
     std::uint8_t Version = 1;
@@ -71,8 +126,18 @@ struct UnwindInfo {
 
     std::optional<RuntimeFunction> ChainedFunction;
     Rva HandlerRva = 0;
+    Rva HandlerDataRva = 0;
+    // For MSVC C++ EH this is the FuncInfo that HandlerDataRva points at. Zero when the handler
+    // data is inline or its shape is not recognised.
+    Rva FuncInfoRva = 0;
+    HandlerDataKind HandlerKind = HandlerDataKind::None;
     std::uint32_t ScopeTableMagic = 0;
     std::vector<ScopeTableEntry> Scopes;
+    // First sixteen bytes of an MSVC FuncInfo record (magic, state count, unwind map and try map
+    // displacements). Compiler revisions extend this structure, so the rest stays in HandlerData.
+    std::array<std::uint32_t, 4> FuncInfoHeader{};
+    // Fully decoded FuncInfo record when HandlerKind is MsvcFuncInfo.
+    std::optional<MsvcFuncInfo> FuncInfoRecord;
     Bytes HandlerData;
 
     [[nodiscard]] bool HasExceptionHandler() const noexcept {
@@ -112,6 +177,20 @@ public:
 
     [[nodiscard]] std::optional<UnwindInfo> UnwindFor(const PeImage& image, Rva address) const;
 
+    // Decodes an MSVC FuncInfo record, including its unwind map, try blocks, handlers and IP to
+    // state map. The tables are read as image-relative RVAs, which is how AMD64 encodes them.
+    [[nodiscard]] std::optional<MsvcFuncInfo> ParseFuncInfo(const PeImage& image, Rva rva) const;
+
+    // Walks chained unwind records starting at `address`, bounded to avoid cycles.
+    [[nodiscard]] std::vector<UnwindInfo> UnwindChain(const PeImage& image, Rva address) const;
+
+    // Structural checks for one unwind record: version, slot arithmetic, code ordering, prologue
+    // bounds, chained record ranges, handler and scope references.
+    [[nodiscard]] std::vector<std::string> ValidateUnwindInfo(const PeImage& image,
+                                                             Rva unwindRva) const;
+
+    [[nodiscard]] static std::vector<std::string> ValidateUnwindCodes(const UnwindInfo& info);
+
     // Registers a leaf function (no prolog, no unwind codes) with an unwind record WEFE emits.
     RuntimeFunction& AddLeafFunction(Rva begin, Rva end);
 
@@ -119,6 +198,8 @@ public:
     RuntimeFunction& AddFunction(Rva begin, Rva end, Bytes unwindInfo);
 
     bool RemoveFunction(Rva begin);
+
+    bool SetFunctionRange(Rva begin, Rva end);
 
     [[nodiscard]] std::vector<std::string> ConsistencyIssues() const;
 

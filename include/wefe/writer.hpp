@@ -40,6 +40,8 @@ struct WriteResult {
     std::vector<std::string> Notes;
     std::vector<std::string> Discarded;
     bool RelaidOut = false;
+    // True when the source carried an Authenticode signature and the output no longer matches it.
+    bool SignatureInvalidated = false;
 };
 
 class ImageWriter {

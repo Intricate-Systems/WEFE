@@ -22,6 +22,11 @@ images routinely contain things that are legal but unusual.
 | `Warning` | Legal but odd. Unsorted imports, a section that is writable and executable, a missing security cookie. |
 | `Error` | The loader would reject the image or a directory is unreadable. |
 
+Every `Diagnostic` also carries a `DiagnosticKind` naming the layer that found it: `Structural`,
+`Bounds`, `Mapping`, `Layout`, `Directory`, `Consistency`, `Security`, `Unsupported`,
+`Modification` or `Reconstruction`. The code says which structure, the kind says whether the
+problem is malformed bytes, an unsupported revision or a modification that would break the image.
+
 `Add` and the report helpers are public, so a tool can build its own report with the same types.
 
 ## What is checked
@@ -34,7 +39,8 @@ Headers and layout:
 | `header.magic` | the optional header is not PE32+ |
 | `header.machine` | the machine is not AMD64 |
 | `header.alignment` | section or file alignment is not a valid power of two |
-| `header.characteristics` | characteristics contradict the image kind |
+| `header.image_size` | `SizeOfImage` is smaller than the headers or does not cover the last section |
+| `header.headers_size` | `SizeOfHeaders` is below the header count or is not file aligned |
 | `section.truncated` | raw data extends past the end of the file |
 | `section.overlap` | two sections claim the same bytes |
 | `section.alignment` | a raw pointer or size is not file aligned |
@@ -42,7 +48,9 @@ Headers and layout:
 | `section.order` | virtual addresses are not ascending |
 | `section.permissions` | a section is writable and executable |
 | `sections.empty` | there are no sections |
-| `entry.missing`, `entry.unmapped` | the entry point is zero or outside every section |
+| `entry.missing`, `entry.unmapped`, `entry.not_code` | the entry point is zero, outside every section, or not executable |
+| `header.image_size`, `header.headers_size` | `SizeOfImage` or `SizeOfHeaders` contradicts the section table |
+| `section.header_overlap`, `section.size`, `section.duplicate` | raw data overlaps the headers, a virtual size is odd, or a name repeats |
 
 Directories:
 
@@ -56,14 +64,31 @@ Directories:
 | `relocation.unmapped`, `relocation.truncated` | a relocation points nowhere or its block is cut short |
 | `unwind.missing`, `unwind.unmapped`, `unwind.version`, `unwind.malformed` | runtime functions or unwind records are inconsistent |
 | `tls.callback` | a TLS callback RVA is not mapped |
+| `loadconfig.cookie`, `loadconfig.guardcf` | the security cookie or a guard table reference is not a valid VA/RVA |
+| `safeseh.table`, `safeseh.handler`, `safeseh.order`, `safeseh.architecture` | the SAFESEH table is unmapped, an entry is not code, entries are unsorted, or the table exists on AMD64 where the loader ignores it |
+| `coff.unparsed`, `coff.consistency` | the COFF symbol or string table is damaged or its counts disagree |
+| `signature.digest`, `signature.invalidated` | the Authenticode digest no longer matches, or a pending modification invalidates it |
 | `checksum.missing`, `checksum.mismatch` | the stored checksum is zero or does not match |
 
 Consistency codes (`import.consistency`, `export.consistency`, `resource.consistency`,
 `relocation.consistency`, `tls.consistency`, `unwind.consistency`, `debug.consistency`,
-`loadconfig.consistency`, `certificate.consistency`, `clr.consistency`) come from each directory's
-own `ConsistencyIssues()`, which checks things like a guard table whose count does not match its
-entries, a certificate whose length is not a multiple of eight, or a CLR image without a table
-stream.
+`loadconfig.consistency`, `certificate.consistency`, `clr.consistency`, `coff.consistency`) come
+from each directory's own `ConsistencyIssues()`, which checks things like a guard table whose count
+does not match its entries, a guard table stored in the wrong order, a certificate whose length is
+not a multiple of eight, or a CLR image without a table stream. Guard table codes name the table:
+`guardcf`, `guardiat`, `guardlongjump`, `guardehcont` and `guard.xfg`.
+
+## Reconstruction validation
+
+```cpp
+wefe::ValidationReport report = image.ValidateRebuild();
+```
+
+`ValidateRebuild` calls `Build`, parses the produced bytes with a fresh `PeImage` and validates
+that image. It reports `rebuild.write`, `rebuild.parse`, `rebuild.sections`, `rebuild.entry`,
+`rebuild.image_base` and `rebuild.metadata` findings, and treats the metadata section that the
+writer appends as expected rather than as an extra section. Use it before accepting a transaction;
+the C++ and C APIs both expose the same operation.
 
 ## Tuning the checks
 
@@ -98,6 +123,9 @@ wefe validate app.exe || exit 1
 ## What validation does not promise
 
 Validation checks structure and internal consistency. It does not prove the code runs, it does not
-verify certificate trust, and it does not check that the image matches a known good build. An image
+check that the image matches a known good build, and it does not decide certificate trust.
+Authenticode verification is a separate call (`VerifyAuthenticode`); it checks the digest, the RSA
+signature and the chain, and needs the caller to supply any root trust anchors because WEFE has no
+trust store. An image
 can validate cleanly and still crash once loaded, which is why the tests also round trip every
 modification through the writer and parse the result again.

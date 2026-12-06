@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <map>
 
+#include "wefe/error.hpp"
 #include "wefe/image.hpp"
 #include "wefe/limits.hpp"
 #include "wefe/text.hpp"
@@ -14,31 +15,33 @@ namespace {
 inline constexpr std::size_t RuntimeFunctionSize = 12;
 inline constexpr std::uint8_t ScopeTableC = 3;
 inline constexpr std::uint8_t ScopeTableCpp = 4;
+inline constexpr std::uint32_t MsvcFuncInfoMagic = 0x19930520u;
+inline constexpr std::uint32_t MsvcFuncInfoMagic21 = 0x19930521u;
+inline constexpr std::uint32_t MsvcFuncInfoMagic22 = 0x19930522u;
+inline constexpr std::uint32_t MaxScopeEntries = 4096;
+inline constexpr std::uint32_t MaxFuncInfoStates = 65536;
+inline constexpr std::uint32_t MaxFuncInfoTryBlocks = 4096;
+inline constexpr std::uint32_t MaxFuncInfoHandlers = 4096;
+inline constexpr std::uint32_t MaxFuncInfoIpEntries = 65536;
 
 std::size_t SlotCount(UnwindOpcode opcode, std::uint8_t opInfo) {
     switch (opcode) {
     case UnwindOpcode::AllocateLarge:
         return opInfo == 0 ? 2 : 3;
+    case UnwindOpcode::SaveNonVolatile:
+    case UnwindOpcode::SaveXmm128:
+    case UnwindOpcode::Epilog:
+        return 2;
     case UnwindOpcode::SaveNonVolatileFar:
     case UnwindOpcode::SaveXmm128Far:
-        return 2;
+    case UnwindOpcode::SpareCode:
+        return 3;
     default:
         return 1;
     }
 }
 
-Bytes ReadHandlerPayload(const PeImage& image, Rva rva, std::uint32_t magic, std::uint32_t scopeCount) {
-    if (magic != ScopeTableC && magic != ScopeTableCpp) {
-        // Unknown language-specific payload: capture a bounded prefix so it can be inspected.
-        const std::uint64_t limit = 256;
-        const std::optional<ByteView> bytes = image.TryReadRva(rva, limit);
-        if (!bytes.has_value()) {
-            return {};
-        }
-        return Bytes(bytes->begin(), bytes->end());
-    }
-    const std::size_t entrySize = magic == ScopeTableC ? 16 : 20;
-    const std::uint64_t length = 8 + static_cast<std::uint64_t>(scopeCount) * entrySize;
+Bytes ReadBounded(const PeImage& image, Rva rva, std::uint64_t length) {
     const std::optional<ByteView> bytes = image.TryReadRva(rva, length);
     if (!bytes.has_value()) {
         return {};
@@ -63,6 +66,148 @@ std::string_view ToString(UnwindOpcode opcode) noexcept {
     case UnwindOpcode::PushMachineFrame: return "push-machine-frame";
     }
     return "unknown";
+}
+
+std::string_view ToString(HandlerDataKind kind) noexcept {
+    switch (kind) {
+    case HandlerDataKind::None: return "none";
+    case HandlerDataKind::CScopeTable: return "c-scope-table";
+    case HandlerDataKind::MsvcFuncInfo: return "msvc-funcinfo";
+    case HandlerDataKind::Opaque: return "opaque";
+    }
+    return "unknown";
+}
+
+std::optional<MsvcFuncInfo> ExceptionDirectory::ParseFuncInfo(const PeImage& image,
+                                                               Rva rva) const {
+    const std::optional<ByteView> prefixBytes = image.TryReadRva(rva, 16);
+    if (!prefixBytes.has_value()) {
+        return std::nullopt;
+    }
+    MsvcFuncInfo info;
+    info.FunctionRva = rva;
+    info.Magic = Reader(*prefixBytes, "funcinfo").U32(0);
+    if (info.Magic != MsvcFuncInfoMagic && info.Magic != MsvcFuncInfoMagic21 &&
+        info.Magic != MsvcFuncInfoMagic22) {
+        return std::nullopt;
+    }
+    const bool hasTypeList = info.Magic == MsvcFuncInfoMagic21 || info.Magic == MsvcFuncInfoMagic22;
+    const bool hasEhFlags = info.Magic == MsvcFuncInfoMagic22;
+    const std::size_t headerSize = hasEhFlags ? 36 : (hasTypeList ? 32 : 28);
+    const std::optional<ByteView> headerBytes = image.TryReadRva(rva, headerSize);
+    if (!headerBytes.has_value()) {
+        info.Issues.push_back("funcinfo header is truncated");
+        return info;
+    }
+    const Reader reader(*headerBytes, "funcinfo");
+    info.MaxState = reader.I32(4);
+    const Rva unwindMapRva = reader.U32(8);
+    const std::uint32_t tryCount = reader.U32(12);
+    const Rva tryMapRva = reader.U32(16);
+    const std::uint32_t ipCount = reader.U32(20);
+    const Rva ipMapRva = reader.U32(24);
+    if (hasTypeList) {
+        info.ESTypeList = reader.U32(28);
+    }
+    if (hasEhFlags) {
+        info.EHFlags = reader.U32(32);
+    }
+
+    if (info.MaxState < -1 || static_cast<std::uint32_t>(info.MaxState) >= MaxFuncInfoStates) {
+        info.Issues.push_back("funcinfo state count is out of range");
+        return info;
+    }
+    const std::uint32_t stateCount = static_cast<std::uint32_t>(info.MaxState + 1);
+    if (stateCount != 0) {
+        if (unwindMapRva == 0) {
+            // A function whose only state is the initial state carries no unwind actions and the
+            // compiler leaves the map pointer zero. That is valid, not a truncated table.
+            if (stateCount > 1) {
+                info.Issues.push_back("funcinfo unwind map pointer is zero");
+            }
+        } else {
+            const std::optional<ByteView> map =
+                image.TryReadRva(unwindMapRva, static_cast<std::uint64_t>(stateCount) * 8);
+            if (!map.has_value()) {
+                info.Issues.push_back("funcinfo unwind map lies outside the image");
+            } else {
+                const Reader entries(*map, "funcinfo unwind map");
+                info.UnwindMap.reserve(stateCount);
+                for (std::uint32_t index = 0; index < stateCount; ++index) {
+                    MsvcUnwindMapEntry entry;
+                    entry.ToState = entries.I32(index * 8);
+                    entry.Action = entries.U32(index * 8 + 4);
+                    info.UnwindMap.push_back(entry);
+                }
+            }
+        }
+    }
+
+    if (tryCount > MaxFuncInfoTryBlocks) {
+        info.Issues.push_back("funcinfo try block count exceeds the supported limit");
+    } else if (tryCount != 0) {
+        const std::optional<ByteView> map =
+            image.TryReadRva(tryMapRva, static_cast<std::uint64_t>(tryCount) * 20);
+        if (!map.has_value()) {
+            info.Issues.push_back("funcinfo try block map lies outside the image");
+        } else {
+            const Reader entries(*map, "funcinfo try block map");
+            info.TryBlocks.reserve(tryCount);
+            for (std::uint32_t index = 0; index < tryCount; ++index) {
+                MsvcTryBlock block;
+                block.TryLow = entries.I32(index * 20);
+                block.TryHigh = entries.I32(index * 20 + 4);
+                block.CatchHigh = entries.I32(index * 20 + 8);
+                const std::uint32_t handlers = entries.U32(index * 20 + 12);
+                const Rva handlerArrayRva = entries.U32(index * 20 + 16);
+                if (handlers > MaxFuncInfoHandlers) {
+                    info.Issues.push_back("funcinfo catch handler count exceeds the supported limit");
+                    info.TryBlocks.push_back(std::move(block));
+                    continue;
+                }
+                if (handlers != 0) {
+                    const std::optional<ByteView> array = image.TryReadRva(
+                        handlerArrayRva, static_cast<std::uint64_t>(handlers) * 16);
+                    if (!array.has_value()) {
+                        info.Issues.push_back("funcinfo catch handler array lies outside the image");
+                    } else {
+                        const Reader handlerReader(*array, "funcinfo catch handlers");
+                        block.Handlers.reserve(handlers);
+                        for (std::uint32_t handlerIndex = 0; handlerIndex < handlers;
+                             ++handlerIndex) {
+                            MsvcHandler handler;
+                            handler.Adjectives = handlerReader.U32(handlerIndex * 16);
+                            handler.TypeRva = handlerReader.U32(handlerIndex * 16 + 4);
+                            handler.CatchObjectOffset = handlerReader.I32(handlerIndex * 16 + 8);
+                            handler.HandlerRva = handlerReader.U32(handlerIndex * 16 + 12);
+                            block.Handlers.push_back(handler);
+                        }
+                    }
+                }
+                info.TryBlocks.push_back(std::move(block));
+            }
+        }
+    }
+
+    if (ipCount > MaxFuncInfoIpEntries) {
+        info.Issues.push_back("funcinfo ip to state count exceeds the supported limit");
+    } else if (ipCount != 0) {
+        const std::optional<ByteView> map =
+            image.TryReadRva(ipMapRva, static_cast<std::uint64_t>(ipCount) * 8);
+        if (!map.has_value()) {
+            info.Issues.push_back("funcinfo ip to state map lies outside the image");
+        } else {
+            const Reader entries(*map, "funcinfo ip to state map");
+            info.IpToStateMap.reserve(ipCount);
+            for (std::uint32_t index = 0; index < ipCount; ++index) {
+                MsvcIpToState entry;
+                entry.Ip = entries.U32(index * 8);
+                entry.State = entries.I32(index * 8 + 4);
+                info.IpToStateMap.push_back(entry);
+            }
+        }
+    }
+    return info;
 }
 
 ExceptionDirectory ExceptionDirectory::Parse(const PeImage& image) {
@@ -191,27 +336,129 @@ std::optional<UnwindInfo> ExceptionDirectory::ParseUnwindInfo(const PeImage& ima
         cursor += 4;
 
         const Rva handlerDataRva = static_cast<Rva>(unwindRva + cursor);
-        const std::optional<ByteView> magicBytes = image.TryReadRva(handlerDataRva, 8);
-        if (magicBytes.has_value()) {
-            const Reader magicReader(*magicBytes, "handler data");
-            info.ScopeTableMagic = magicReader.U32(0);
-            const std::uint32_t scopeCount = magicReader.U32(4);
-            if (info.ScopeTableMagic == ScopeTableC && scopeCount <= 4096) {
-                const std::optional<ByteView> scopes =
-                    image.TryReadRva(handlerDataRva + 8, static_cast<std::uint64_t>(scopeCount) * 16);
+        info.HandlerDataRva = handlerDataRva;
+        const std::optional<ByteView> headerBytes = image.TryReadRva(handlerDataRva, 8);
+        if (!headerBytes.has_value()) {
+            return info;
+        }
+        const Reader headerReader(*headerBytes, "handler data");
+        const std::uint32_t first = headerReader.U32(0);
+        const std::uint32_t second = headerReader.U32(4);
+        info.ScopeTableMagic = first;
+
+        const auto isFuncInfoMagic = [](std::uint32_t magic) {
+            return magic == MsvcFuncInfoMagic || magic == MsvcFuncInfoMagic21 ||
+                   magic == MsvcFuncInfoMagic22;
+        };
+        const auto readFuncInfo = [this, &image, &info](Rva rva) {
+            const Bytes prefix = ReadBounded(image, rva, 16);
+            const Reader prefixReader(AsBytes(prefix), "funcinfo header");
+            for (std::size_t field = 0; field < info.FuncInfoHeader.size(); ++field) {
+                if ((field + 1) * 4 <= prefix.size()) {
+                    info.FuncInfoHeader[field] = prefixReader.U32(field * 4);
+                }
+            }
+            info.FuncInfoRecord = ParseFuncInfo(image, rva);
+            info.HandlerData = ReadBounded(image, rva, 256);
+        };
+
+        // Handler data often sits at the end of .xdata. The next runtime function's unwind record
+        // bounds it, which is what stops a mistaken count from swallowing adjacent records.
+        std::uint64_t available = image.Optional().SizeOfImage != 0
+                                      ? image.Optional().SizeOfImage
+                                      : 0xFFFFFFFFull;
+        for (const RuntimeFunction& function : m_Functions) {
+            if (function.UnwindInfoAddress > handlerDataRva &&
+                function.UnwindInfoAddress < available) {
+                available = function.UnwindInfoAddress;
+            }
+        }
+        available = available > handlerDataRva ? available - handlerDataRva : 0;
+
+        const auto scopeTableIsValid = [&image](const std::vector<ScopeTableEntry>& scopes) {
+            if (scopes.empty()) {
+                return false;
+            }
+            for (const ScopeTableEntry& scope : scopes) {
+                if (scope.BeginAddress >= scope.EndAddress ||
+                    !image.RvaMapped(scope.BeginAddress)) {
+                    return false;
+                }
+                if (scope.HandlerAddress != 0 && !image.RvaMapped(scope.HandlerAddress)) {
+                    return false;
+                }
+                if (scope.JumpTarget != 0 && !image.RvaMapped(scope.JumpTarget)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (isFuncInfoMagic(first)) {
+            info.HandlerKind = HandlerDataKind::MsvcFuncInfo;
+            info.FuncInfoRva = handlerDataRva;
+            readFuncInfo(handlerDataRva);
+        } else if (first == ScopeTableC || first == ScopeTableCpp) {
+            // Older producers placed a scope table magic followed by a count; keep decoding it.
+            info.HandlerKind = HandlerDataKind::CScopeTable;
+            const std::size_t entrySize = first == ScopeTableC ? 16 : 20;
+            if (second <= MaxScopeEntries &&
+                8 + static_cast<std::uint64_t>(second) * entrySize <= available) {
+                const std::optional<ByteView> scopes = image.TryReadRva(
+                    handlerDataRva + 8, static_cast<std::uint64_t>(second) * entrySize);
                 if (scopes.has_value()) {
                     const Reader scopeReader(*scopes, "scope table");
-                    for (std::uint32_t index = 0; index < scopeCount; ++index) {
+                    for (std::uint32_t index = 0; index < second; ++index) {
                         ScopeTableEntry scope;
-                        scope.BeginAddress = scopeReader.U32(index * 16);
-                        scope.EndAddress = scopeReader.U32(index * 16 + 4);
-                        scope.HandlerAddress = scopeReader.U32(index * 16 + 8);
-                        scope.JumpTarget = scopeReader.U32(index * 16 + 12);
+                        scope.BeginAddress = scopeReader.U32(index * entrySize);
+                        scope.EndAddress = scopeReader.U32(index * entrySize + 4);
+                        scope.HandlerAddress = scopeReader.U32(index * entrySize + 8);
+                        scope.JumpTarget = scopeReader.U32(index * entrySize + 12);
                         info.Scopes.push_back(scope);
                     }
                 }
             }
-            info.HandlerData = ReadHandlerPayload(image, handlerDataRva, info.ScopeTableMagic, scopeCount);
+            info.HandlerData = ReadBounded(image, handlerDataRva,
+                                           8 + static_cast<std::uint64_t>(second) * entrySize);
+            if (!scopeTableIsValid(info.Scopes)) {
+                info.Scopes.clear();
+                info.HandlerKind = HandlerDataKind::Opaque;
+            }
+        } else if (first != 0 && image.FindSectionByRva(first) != nullptr) {
+            // __CxxFrameHandler3 stores a language-data RVA that points at the FuncInfo.
+            const std::optional<ByteView> target = image.TryReadRva(first, 4);
+            if (target.has_value() && isFuncInfoMagic(Reader(*target, "funcinfo").U32(0))) {
+                info.HandlerKind = HandlerDataKind::MsvcFuncInfo;
+                info.FuncInfoRva = first;
+                readFuncInfo(first);
+            } else {
+                info.HandlerKind = HandlerDataKind::Opaque;
+                info.HandlerData = ReadBounded(image, handlerDataRva, 256);
+            }
+        } else if (first <= MaxScopeEntries && 4 + static_cast<std::uint64_t>(first) * 16 <= available) {
+            // __C_specific_handler data is a count followed by 16-byte scope records.
+            info.HandlerKind = HandlerDataKind::CScopeTable;
+            const std::uint64_t length = 4 + static_cast<std::uint64_t>(first) * 16;
+            const Bytes data = ReadBounded(image, handlerDataRva, length);
+            if (data.size() == length) {
+                const Reader scopeReader(AsBytes(data), "scope table");
+                for (std::uint32_t index = 0; index < first; ++index) {
+                    ScopeTableEntry scope;
+                    scope.BeginAddress = scopeReader.U32(4 + index * 16);
+                    scope.EndAddress = scopeReader.U32(8 + index * 16);
+                    scope.HandlerAddress = scopeReader.U32(12 + index * 16);
+                    scope.JumpTarget = scopeReader.U32(16 + index * 16);
+                    info.Scopes.push_back(scope);
+                }
+            }
+            info.HandlerData = data;
+            if (!scopeTableIsValid(info.Scopes)) {
+                info.Scopes.clear();
+                info.HandlerKind = HandlerDataKind::Opaque;
+            }
+        } else {
+            info.HandlerKind = HandlerDataKind::Opaque;
+            info.HandlerData = ReadBounded(image, handlerDataRva, 256);
         }
     }
 
@@ -224,6 +471,149 @@ std::optional<UnwindInfo> ExceptionDirectory::UnwindFor(const PeImage& image, Rv
         return std::nullopt;
     }
     return ParseUnwindInfo(image, function->UnwindInfoAddress);
+}
+
+std::vector<UnwindInfo> ExceptionDirectory::UnwindChain(const PeImage& image, Rva address) const {
+    std::vector<UnwindInfo> chain;
+    const RuntimeFunction* function = FindFunction(address);
+    if (function == nullptr) {
+        return chain;
+    }
+    std::vector<Rva> visited{function->UnwindInfoAddress};
+    std::optional<UnwindInfo> current = ParseUnwindInfo(image, function->UnwindInfoAddress);
+    for (std::size_t depth = 0; current.has_value() && depth < 32; ++depth) {
+        const bool chained = current->Chained();
+        const Rva nextUnwind = current->ChainedFunction.has_value()
+                                   ? current->ChainedFunction->UnwindInfoAddress
+                                   : 0;
+        chain.push_back(std::move(*current));
+        current.reset();
+        if (!chained || nextUnwind == 0) {
+            break;
+        }
+        if (std::find(visited.begin(), visited.end(), nextUnwind) != visited.end()) {
+            break;
+        }
+        visited.push_back(nextUnwind);
+        current = ParseUnwindInfo(image, nextUnwind);
+    }
+    return chain;
+}
+
+std::vector<std::string> ExceptionDirectory::ValidateUnwindCodes(const UnwindInfo& info) {
+    std::vector<std::string> issues;
+    if (info.Version != 1 && info.Version != 2) {
+        issues.push_back("unwind info version " + std::to_string(info.Version) +
+                         " is not a documented version");
+    }
+    if (info.FrameRegister > 15) {
+        issues.push_back("unwind frame register index is out of range");
+    }
+    std::uint32_t previousOffset = 0xFF;
+    for (const UnwindCode& code : info.Codes) {
+        // The code array is padded to an even number of slots with a zero slot. Padding is not an
+        // instruction and may repeat after the last real code, so it does not take part in the
+        // ordering check.
+        const bool padding = code.CodeOffset == 0 && code.Opcode == UnwindOpcode::PushNonVolatile &&
+                             code.OpInfo == 0 && code.Extra == 0;
+        if (padding) {
+            continue;
+        }
+        // Version 2 epilog records are stored before the prolog codes and carry an epilog offset,
+        // so they do not participate in the descending prolog-code ordering rule.
+        if (code.Opcode == UnwindOpcode::Epilog || code.Opcode == UnwindOpcode::SpareCode) {
+            continue;
+        }
+        if (static_cast<std::uint8_t>(code.Opcode) >
+            static_cast<std::uint8_t>(UnwindOpcode::PushMachineFrame)) {
+            issues.push_back("unwind record uses an unknown operation code");
+        }
+        if (code.CodeOffset > info.SizeOfProlog) {
+            issues.push_back("unwind code offset lies past the declared prolog size");
+        }
+        if (code.CodeOffset > previousOffset) {
+            issues.push_back("unwind codes are not ordered by descending code offset");
+        }
+        previousOffset = code.CodeOffset;
+    }
+    return issues;
+}
+
+std::vector<std::string> ExceptionDirectory::ValidateUnwindInfo(const PeImage& image,
+                                                                Rva unwindRva) const {
+    std::vector<std::string> issues;
+    const std::optional<UnwindInfo> parsed = ParseUnwindInfo(image, unwindRva);
+    if (!parsed.has_value()) {
+        issues.push_back("unwind info at rva 0x" + Hex(unwindRva) + " could not be decoded");
+        return issues;
+    }
+    for (const std::string& issue : ValidateUnwindCodes(*parsed)) {
+        issues.push_back(issue);
+    }
+    if (parsed->Chained()) {
+        if (!parsed->ChainedFunction.has_value()) {
+            issues.push_back("chained unwind info has no parent runtime function");
+        } else {
+            if (parsed->ChainedFunction->BeginAddress >= parsed->ChainedFunction->EndAddress) {
+                issues.push_back("chained runtime function has an empty range");
+            }
+            if (parsed->ChainedFunction->UnwindInfoAddress == unwindRva) {
+                issues.push_back("chained unwind info references itself");
+            }
+            if (!image.RvaMapped(parsed->ChainedFunction->UnwindInfoAddress)) {
+                issues.push_back("chained unwind info is not mapped");
+            }
+        }
+    }
+    if (parsed->HasExceptionHandler() || parsed->HasTerminationHandler()) {
+        if (parsed->HandlerRva == 0) {
+            issues.push_back("unwind record declares a handler but the handler rva is zero");
+        } else if (!image.RvaMapped(parsed->HandlerRva)) {
+            issues.push_back("language exception handler is not mapped");
+        }
+        if (parsed->HandlerKind == HandlerDataKind::MsvcFuncInfo &&
+            parsed->HandlerData.empty()) {
+            issues.push_back("language handler data could not be read");
+        }
+        for (const ScopeTableEntry& scope : parsed->Scopes) {
+            if (scope.BeginAddress >= scope.EndAddress) {
+                issues.push_back("scope table entry has an empty or inverted range");
+            }
+            if (scope.HandlerAddress != 0 && !image.RvaMapped(scope.HandlerAddress)) {
+                issues.push_back("scope handler is not mapped");
+            }
+            if (scope.JumpTarget != 0 && !image.RvaMapped(scope.JumpTarget)) {
+                issues.push_back("scope jump target is not mapped");
+            }
+        }
+        if (parsed->FuncInfoRecord.has_value()) {
+            for (const std::string& issue : parsed->FuncInfoRecord->Issues) {
+                issues.push_back(issue);
+            }
+            for (const MsvcTryBlock& block : parsed->FuncInfoRecord->TryBlocks) {
+                if (block.TryLow > block.TryHigh) {
+                    issues.push_back("funcinfo try block has an inverted state range");
+                }
+                if (block.CatchHigh < block.TryHigh) {
+                    issues.push_back("funcinfo try block catch states overlap the try range");
+                }
+                for (const MsvcHandler& handler : block.Handlers) {
+                    if (handler.HandlerRva == 0 || !image.RvaMapped(handler.HandlerRva)) {
+                        issues.push_back("funcinfo catch handler is not mapped");
+                    }
+                    if (handler.TypeRva != 0 && !image.RvaMapped(handler.TypeRva)) {
+                        issues.push_back("funcinfo catch type descriptor is not mapped");
+                    }
+                }
+            }
+            for (const MsvcIpToState& entry : parsed->FuncInfoRecord->IpToStateMap) {
+                if (!image.RvaMapped(entry.Ip)) {
+                    issues.push_back("funcinfo ip to state entry points outside the image");
+                }
+            }
+        }
+    }
+    return issues;
 }
 
 Bytes ExceptionDirectory::LeafUnwindInfo() {
@@ -263,6 +653,9 @@ Bytes ExceptionDirectory::PushUnwindInfo(const std::vector<std::pair<std::uint8_
 }
 
 RuntimeFunction& ExceptionDirectory::AddLeafFunction(Rva begin, Rva end) {
+    if (end <= begin) {
+        throw Error(ErrorCode::InvalidArgument, "runtime function end must be after begin");
+    }
     RuntimeFunction function;
     function.BeginAddress = begin;
     function.EndAddress = end;
@@ -274,6 +667,9 @@ RuntimeFunction& ExceptionDirectory::AddLeafFunction(Rva begin, Rva end) {
 }
 
 RuntimeFunction& ExceptionDirectory::AddFunction(Rva begin, Rva end, Bytes unwindInfo) {
+    if (end <= begin) {
+        throw Error(ErrorCode::InvalidArgument, "runtime function end must be after begin");
+    }
     RuntimeFunction function;
     function.BeginAddress = begin;
     function.EndAddress = end;
@@ -300,6 +696,25 @@ bool ExceptionDirectory::RemoveFunction(Rva begin) {
                       m_Generated.end());
     MarkModified();
     return true;
+}
+
+bool ExceptionDirectory::SetFunctionRange(Rva begin, Rva end) {
+    if (end <= begin) {
+        return false;
+    }
+    for (RuntimeFunction& function : m_Functions) {
+        if (function.BeginAddress == begin) {
+            function.EndAddress = end;
+            for (GeneratedUnwind& generated : m_Generated) {
+                if (generated.Function.BeginAddress == begin) {
+                    generated.Function.EndAddress = end;
+                }
+            }
+            MarkModified();
+            return true;
+        }
+    }
+    return false;
 }
 
 void ExceptionDirectory::MarkModified() {
@@ -340,6 +755,7 @@ DirectoryBlob ExceptionDirectory::Serialize() const {
     }
 
     blob.Data.resize(functions.size() * RuntimeFunctionSize, 0);
+    blob.DirectorySize = blob.Data.size();
     std::vector<std::pair<std::size_t, const Bytes*>> pending;
     for (std::size_t index = 0; index < functions.size(); ++index) {
         const RuntimeFunction& function = functions[index];

@@ -20,6 +20,7 @@ wefe_add_example(wefe_example_loadconfig load_config.cpp)
 wefe_add_example(wefe_example_modify modify_image.cpp)
 wefe_add_example(wefe_example_add_section add_section.cpp)
 wefe_add_example(wefe_example_rebuild rebuild_and_validate.cpp)
+wefe_add_example(wefe_example_transactions transactions.cpp)
 
 add_executable(wefe_example_capi capi_demo.c)
 target_link_libraries(wefe_example_capi PRIVATE WEFE::wefe)

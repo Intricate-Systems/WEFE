@@ -143,7 +143,11 @@ TEST(capi_bound_imports_and_clr) {
     EXPECT_EQ(wefe_bound_import_count(image), static_cast<size_t>(0));
     EXPECT_EQ(wefe_verify_signature_digest(image), 0);
     EXPECT_EQ(wefe_clr_module_name(image)[0], '\0');
+    EXPECT_EQ(wefe_clr_stream_count(image), static_cast<size_t>(0));
     EXPECT_EQ(wefe_clr_table_row_count(image, 0), 0u);
+    EXPECT_EQ(wefe_enclave_import_count(image), static_cast<size_t>(0));
+    EXPECT_EQ(wefe_volatile_access_count(image), static_cast<size_t>(0));
+    EXPECT_EQ(wefe_dynamic_relocation_block_count(image), static_cast<size_t>(0));
 
     ASSERT_EQ(wefe_add_bound_import(image, "KERNEL32.dll", 0x65432100u, &error), WEFE_OK);
     ASSERT_EQ(wefe_bound_import_count(image), static_cast<size_t>(1));
@@ -198,4 +202,29 @@ TEST(capi_save_to_file) {
 
     std::error_code code;
     std::filesystem::remove(path, code);
+}
+
+TEST(capi_authenticode_and_clr_helpers) {
+    const wefe::Bytes sample = wefe::test::SampleExecutable();
+    wefe_image* image = nullptr;
+    wefe_error* error = nullptr;
+    ASSERT_EQ(wefe_image_from_memory(sample.data(), sample.size(), &image, &error), WEFE_OK);
+
+    wefe_authenticode_result result;
+    wefe_authenticode_result_init(&result);
+    EXPECT_EQ(wefe_verify_authenticode(image, nullptr, 0, &result, &error), WEFE_OK);
+    EXPECT_EQ(result.signed_image, 0);
+
+    uint8_t* metadata = nullptr;
+    size_t metadataSize = 0;
+    EXPECT_EQ(wefe_clr_serialize_metadata(image, &metadata, &metadataSize, &error), WEFE_ERROR);
+    EXPECT_TRUE(metadata == nullptr);
+    EXPECT_EQ(wefe_clr_set_module_name(image, "Renamed", &error), WEFE_ERROR);
+
+    uint32_t funcinfoRva = 0;
+    EXPECT_EQ(wefe_funcinfo_summary(image, 0, &funcinfoRva, nullptr, nullptr, nullptr, nullptr,
+                                    nullptr),
+              WEFE_ERROR);
+
+    wefe_image_free(image);
 }

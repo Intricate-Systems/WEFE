@@ -1,3 +1,5 @@
+#include <filesystem>
+
 #include "helpers.hpp"
 #include "samples.hpp"
 #include "test_framework.hpp"
@@ -356,6 +358,16 @@ TEST(clr_absent) {
     EXPECT_FALSE(image.IsManaged());
 }
 
+TEST(directory_status_keeps_parse_warning) {
+    DirectoryStatus status;
+    status.Present = true;
+    status.Warning = "structure is only partially understood";
+    status.MarkParsed();
+    EXPECT_TRUE(status.Parsed);
+    EXPECT_EQ(std::string(status.Warning), std::string("structure is only partially understood"));
+    EXPECT_EQ(status.State(), DirectoryState::PartiallyParsed);
+}
+
 TEST(clr_metadata_tables_and_heaps) {
     PeImage image = PeImage::FromBytes(test::SampleExecutable());
     Section& section = image.AcquireDataSection(".wefeclr");
@@ -390,6 +402,58 @@ TEST(clr_metadata_tables_and_heaps) {
     EXPECT_EQ(clr.ModuleName(), std::string("ModuleName"));
     EXPECT_EQ(clr.String(1), std::string("ModuleName"));
     EXPECT_TRUE(clr.Guid(1).empty());
+    EXPECT_TRUE(clr.ConsistencyIssues().empty());
+}
+
+TEST(clr_metadata_rewrite_roundtrip) {
+    PeImage image = PeImage::FromBytes(test::SampleExecutable());
+    Section& section = image.AcquireDataSection(".wefeclr");
+    const Rva headerRva = section.AppendData(Bytes(72, 0), 8);
+    const Bytes metadata = MakeMinimalClrMetadata();
+    const Rva metadataRva = section.AppendData(AsBytes(metadata), 4);
+
+    Bytes header(72, 0);
+    Writer writer(header);
+    writer.PutU32(0, 72);
+    writer.PutU16(4, 2);
+    writer.PutU16(6, 5);
+    writer.PutU32(8, metadataRva);
+    writer.PutU32(12, static_cast<std::uint32_t>(metadata.size()));
+    writer.PutU32(16, 1);
+    image.PatchBytes(headerRva, AsBytes(header));
+    DataDirectory directory;
+    directory.Address = headerRva;
+    directory.Size = 72;
+    image.SetDirectory(DirectoryIndex::ClrRuntime, directory);
+
+    ClrRuntime& clr = image.Clr();
+    ASSERT_TRUE(clr.Parsed());
+    ASSERT_EQ(clr.Tables().size(), static_cast<std::size_t>(1));
+    const std::uint32_t index = clr.AddString("Renamed.Module");
+    EXPECT_EQ(clr.AddString("Renamed.Module"), index);
+    ASSERT_TRUE(clr.SetModuleName("Renamed.Module"));
+    EXPECT_TRUE(clr.Modified());
+    EXPECT_EQ(clr.ModuleName(), std::string("Renamed.Module"));
+
+    // A new ModuleRef row proves the row decoder and serializer agree on column widths.
+    const std::uint32_t row = clr.AddRow(0x1A);
+    EXPECT_EQ(row, 0u);
+    EXPECT_TRUE(clr.SetCell(0x1A, 0, 0, clr.AddString("Imported.dll")));
+    const Bytes rebuilt = clr.SerializeMetadata();
+    EXPECT_FALSE(rebuilt.empty());
+
+    const Bytes serialized = image.Serialize();
+    PeImage reparsed = PeImage::FromBytes(serialized);
+    const ClrRuntime& after = reparsed.Clr();
+    ASSERT_TRUE(after.Present());
+    ASSERT_TRUE(after.Parsed());
+    EXPECT_EQ(after.ModuleName(), std::string("Renamed.Module"));
+    EXPECT_EQ(after.RowCount(0), 1u);
+    EXPECT_EQ(after.RowCount(0x1A), 1u);
+    ASSERT_TRUE(after.FindTable(0x1A) != nullptr);
+    EXPECT_EQ(after.String(after.FindTable(0x1A)->Rows[0][0]), std::string("Imported.dll"));
+    EXPECT_TRUE(after.ConsistencyIssues().empty());
+    EXPECT_EQ(reparsed.Directory(DirectoryIndex::ClrRuntime).Size, 72u);
 }
 
 TEST(bound_imports_roundtrip) {
@@ -440,13 +504,15 @@ TEST(loadconfig_trailing_bytes_preserved) {
     const LoadConfigDirectory& config = image.LoadConfig();
     ASSERT_TRUE(config.Parsed());
     EXPECT_EQ(config.StructureSize(), 0x150u);
-    EXPECT_EQ(config.TrailingBytes().size(), static_cast<std::size_t>(0x10));
+    EXPECT_EQ(config.UmaFunctionPointers(), 0x5A5A5A5A5A5A5A5Aull);
+    EXPECT_EQ(config.TrailingBytes().size(), static_cast<std::size_t>(8));
 
     const PeImage reparsed = PeImage::FromBytes(image.Serialize());
     const LoadConfigDirectory& parsed = reparsed.LoadConfig();
     ASSERT_TRUE(parsed.Parsed());
     EXPECT_EQ(parsed.StructureSize(), 0x150u);
-    ASSERT_EQ(parsed.TrailingBytes().size(), static_cast<std::size_t>(0x10));
+    EXPECT_EQ(parsed.UmaFunctionPointers(), 0x5A5A5A5A5A5A5A5Aull);
+    ASSERT_EQ(parsed.TrailingBytes().size(), static_cast<std::size_t>(8));
     EXPECT_EQ(parsed.TrailingBytes()[0], static_cast<std::uint8_t>(0x5A));
 }
 
@@ -473,6 +539,39 @@ TEST(authenticode_digest_binds_image_contents) {
     PeImage broken = PeImage::FromBytes(std::move(tampered));
     EXPECT_FALSE(VerifyAuthenticodeDigest(broken, &reason));
     EXPECT_FALSE(reason.empty());
+}
+
+TEST(authenticode_digest_omits_instead_of_zeroing_fields) {
+    const PeImage image = PeImage::FromBytes(test::SampleExecutable());
+    // The checksum and certificate directory entry are omitted from the hashed stream, not
+    // replaced with zeroes. This vector catches a zero-fill regression.
+    EXPECT_EQ(ToHexString(AsBytes(ComputeAuthenticodeDigest(image, DigestAlgorithm::Sha256))),
+              "ff6cf3b307bb9c9727b6675252f5199aa1c1e9ddad260358347eb6cb288a7773");
+}
+
+TEST(authenticode_verify_real_signed_image) {
+    const std::filesystem::path path = "C:/Windows/System32/kernel32.dll";
+    if (!std::filesystem::exists(path)) {
+        return;
+    }
+    PeImage image = PeImage::FromFile(path);
+    const AuthenticodeVerification verification = VerifyAuthenticode(image);
+    EXPECT_TRUE(verification.Signed);
+    EXPECT_TRUE(verification.DigestMatches);
+    EXPECT_TRUE(verification.SignatureVerified);
+    EXPECT_FALSE(verification.SignerSubject.empty());
+    EXPECT_FALSE(verification.RootTrusted);
+    EXPECT_FALSE(verification.Chain.empty());
+
+    // Changing one byte of code must break the digest binding but leave the RSA signature valid.
+    const Section* code = image.FindSection(".text");
+    ASSERT_TRUE(code != nullptr);
+    Bytes tampered = image.RawFile();
+    tampered[code->PointerToRawData()] ^= 0xFF;
+    const PeImage broken = PeImage::FromBytes(std::move(tampered));
+    const AuthenticodeVerification brokenResult = VerifyAuthenticode(broken);
+    EXPECT_TRUE(brokenResult.Signed);
+    EXPECT_FALSE(brokenResult.DigestMatches);
 }
 
 TEST(rich_header_absent_on_builder_images) {

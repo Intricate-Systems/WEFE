@@ -1,8 +1,10 @@
 #include "wefe/capi.h"
 
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <new>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -22,6 +24,11 @@ struct wefe_image {
 struct wefe_report {
     wefe::ValidationReport Report;
     std::vector<std::string> Messages;
+};
+
+struct wefe_transaction {
+    explicit wefe_transaction(wefe::PeImage& image) : Transaction(image) {}
+    wefe::ImageTransaction Transaction;
 };
 
 namespace {
@@ -551,6 +558,65 @@ wefe_status_t wefe_debug_entry_at(const wefe_image* image, size_t index, uint32_
     return WEFE_OK;
 }
 
+wefe_status_t wefe_add_debug_entry(wefe_image* image, uint32_t type, const uint8_t* data,
+                                   size_t size, wefe_error** error) {
+    if (image == nullptr || (data == nullptr && size != 0)) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    try {
+        wefe::DebugEntry entry;
+        entry.Type = static_cast<wefe::DebugType>(type);
+        if (size != 0) {
+            entry.RawData.assign(data, data + size);
+        }
+        entry.SizeOfData = static_cast<uint32_t>(entry.RawData.size());
+        image->Image.Debug().Add(std::move(entry));
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    } catch (const std::exception& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_remove_debug_entry(wefe_image* image, size_t index, int* removed,
+                                      wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        const bool result = image->Image.Debug().Remove(index);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (removed != nullptr) {
+            *removed = result ? 1 : 0;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_set_pdb_path(wefe_image* image, const char* path, const uint8_t* guid,
+                                size_t guid_size, uint32_t age, wefe_error** error) {
+    if (image == nullptr || path == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image and path are required");
+    }
+    try {
+        wefe::Bytes guidBytes;
+        if (guid != nullptr && guid_size != 0) {
+            guidBytes.assign(guid, guid + guid_size);
+        }
+        image->Image.Debug().SetPdbPath(path, std::move(guidBytes), age);
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
 int wefe_has_load_config(const wefe_image* image) {
     if (image == nullptr) {
         return 0;
@@ -560,6 +626,27 @@ int wefe_has_load_config(const wefe_image* image) {
     } catch (...) {
         return 0;
     }
+}
+
+uint32_t wefe_load_config_structure_size(const wefe_image* image) {
+    if (image == nullptr) {
+        return 0;
+    }
+    return image->Image.LoadConfig().StructureSize();
+}
+
+const uint8_t* wefe_load_config_trailing(const wefe_image* image, size_t* size) {
+    if (size != nullptr) {
+        *size = 0;
+    }
+    if (image == nullptr) {
+        return nullptr;
+    }
+    const wefe::Bytes& trailing = image->Image.LoadConfig().TrailingBytes();
+    if (size != nullptr) {
+        *size = trailing.size();
+    }
+    return trailing.empty() ? nullptr : trailing.data();
 }
 
 uint64_t wefe_security_cookie(const wefe_image* image) {
@@ -576,6 +663,10 @@ uint32_t wefe_guard_flags(const wefe_image* image) {
     return image->Image.LoadConfig().GuardFlags();
 }
 
+int wefe_guard_cf_enabled(const wefe_image* image) {
+    return image == nullptr ? 0 : (image->Image.LoadConfig().GuardCfEnabled() ? 1 : 0);
+}
+
 size_t wefe_guard_cf_function_count(const wefe_image* image) {
     if (image == nullptr) {
         return 0;
@@ -588,6 +679,39 @@ uint32_t wefe_guard_cf_function_at(const wefe_image* image, size_t index) {
         return 0;
     }
     return image->Image.LoadConfig().GuardCfFunctions()[index];
+}
+
+uint32_t wefe_guard_cf_function_flags_at(const wefe_image* image, size_t index) {
+    if (image == nullptr) {
+        return 0;
+    }
+    const wefe::LoadConfigDirectory& config = image->Image.LoadConfig();
+    return index < config.GuardCfFunctionFlags().size() ? config.GuardCfFunctionFlags()[index]
+                                                       : 0;
+}
+
+uint64_t wefe_guard_xfg_check_function(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().GuardXfgCheckFunctionPointer();
+}
+
+uint64_t wefe_guard_xfg_dispatch_function(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().GuardXfgDispatchFunctionPointer();
+}
+
+uint64_t wefe_guard_xfg_table_dispatch_function(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().GuardXfgTableDispatchFunctionPointer();
+}
+
+uint64_t wefe_guard_memcpy_function(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().GuardMemcpyFunctionPointer();
+}
+
+uint64_t wefe_uma_function_pointers(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().UmaFunctionPointers();
+}
+
+int wefe_safe_seh_enabled(const wefe_image* image) {
+    return image == nullptr ? 0 : (image->Image.LoadConfig().SafeSehEnabled() ? 1 : 0);
 }
 
 size_t wefe_runtime_function_count(const wefe_image* image) {
@@ -631,6 +755,59 @@ size_t wefe_certificate_count(const wefe_image* image) {
         return image->Image.CertificatesTable().Count();
     } catch (...) {
         return 0;
+    }
+}
+
+wefe_status_t wefe_add_certificate(wefe_image* image, uint16_t type, const uint8_t* data,
+                                   size_t size, wefe_error** error) {
+    if (image == nullptr || (data == nullptr && size != 0)) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    try {
+        wefe::Bytes bytes;
+        if (size != 0) {
+            bytes.assign(data, data + size);
+        }
+        image->Image.CertificatesTable().Add(std::move(bytes),
+                                             static_cast<wefe::CertificateType>(type));
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    } catch (const std::exception& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_remove_certificate(wefe_image* image, size_t index, int* removed,
+                                      wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        const bool result = image->Image.CertificatesTable().Remove(index);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (removed != nullptr) {
+            *removed = result ? 1 : 0;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_clear_certificates(wefe_image* image, wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        image->Image.CertificatesTable().Clear();
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
     }
 }
 
@@ -748,11 +925,147 @@ const char* wefe_clr_module_name(const wefe_image* image) {
     return image->Image.Clr().ModuleName().c_str();
 }
 
+const uint8_t* wefe_clr_metadata(const wefe_image* image, size_t* size) {
+    if (size != nullptr) {
+        *size = 0;
+    }
+    if (image == nullptr) {
+        return nullptr;
+    }
+    const wefe::Bytes& metadata = image->Image.Clr().Metadata();
+    if (size != nullptr) {
+        *size = metadata.size();
+    }
+    return metadata.empty() ? nullptr : metadata.data();
+}
+
+size_t wefe_clr_stream_count(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.Clr().Streams().size();
+}
+
+wefe_status_t wefe_clr_stream_at(const wefe_image* image, size_t index, const char** name,
+                                 uint32_t* offset, uint32_t* size) {
+    if (image == nullptr) {
+        return WEFE_ERROR;
+    }
+    const wefe::ClrRuntime& clr = image->Image.Clr();
+    if (index >= clr.Streams().size()) {
+        return WEFE_ERROR;
+    }
+    const wefe::ClrStream& stream = clr.Streams()[index];
+    if (name != nullptr) {
+        *name = stream.Name.c_str();
+    }
+    if (offset != nullptr) {
+        *offset = stream.Offset;
+    }
+    if (size != nullptr) {
+        *size = stream.Size;
+    }
+    return WEFE_OK;
+}
+
 uint32_t wefe_clr_table_row_count(const wefe_image* image, uint8_t table) {
     if (image == nullptr) {
         return 0;
     }
     return image->Image.Clr().RowCount(table);
+}
+
+wefe_status_t wefe_clr_table_cell(const wefe_image* image, uint8_t table, uint32_t row,
+                                  uint32_t column, uint32_t* value) {
+    if (image == nullptr || value == nullptr) {
+        return WEFE_ERROR;
+    }
+    const wefe::ClrTable* decoded = image->Image.Clr().FindTable(table);
+    if (decoded == nullptr || row >= decoded->Rows.size() ||
+        column >= decoded->Rows[row].size()) {
+        return WEFE_ERROR;
+    }
+    *value = decoded->Rows[row][column];
+    return WEFE_OK;
+}
+
+wefe_status_t wefe_clr_set_module_name(wefe_image* image, const char* name, wefe_error** error) {
+    if (image == nullptr || name == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument),
+                    "image and name are required");
+    }
+    try {
+        if (!image->Image.Clr().SetModuleName(name)) {
+            return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidState),
+                        "image has no module metadata row to rename");
+        }
+        return WEFE_OK;
+    } catch (const std::exception& exception) {
+        return Fail(error, exception);
+    }
+}
+
+wefe_status_t wefe_clr_serialize_metadata(const wefe_image* image, uint8_t** data, size_t* size,
+                                          wefe_error** error) {
+    if (image == nullptr || data == nullptr || size == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    *data = nullptr;
+    *size = 0;
+    try {
+        const wefe::Bytes metadata = image->Image.Clr().SerializeMetadata();
+        auto* buffer = new (std::nothrow) uint8_t[metadata.size()];
+        if (buffer == nullptr) {
+            return Fail(error, static_cast<int>(wefe::ErrorCode::LimitExceeded), "out of memory");
+        }
+        if (!metadata.empty()) {
+            std::memcpy(buffer, metadata.data(), metadata.size());
+        }
+        *data = buffer;
+        *size = metadata.size();
+        return WEFE_OK;
+    } catch (const std::exception& exception) {
+        return Fail(error, exception);
+    }
+}
+
+void wefe_authenticode_result_init(wefe_authenticode_result* result) {
+    if (result == nullptr) {
+        return;
+    }
+    std::memset(result, 0, sizeof(*result));
+}
+
+wefe_status_t wefe_verify_authenticode(const wefe_image* image, const uint8_t* root_der,
+                                       size_t root_size, wefe_authenticode_result* result,
+                                       wefe_error** error) {
+    if (image == nullptr || result == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    wefe_authenticode_result_init(result);
+    try {
+        wefe::AuthenticodeVerifyOptions options;
+        if (root_der != nullptr && root_size > 0) {
+            options.TrustedRoots.emplace_back(root_der, root_der + root_size);
+        }
+        const wefe::AuthenticodeVerification verification =
+            wefe::VerifyAuthenticode(image->Image, options);
+        result->signed_image = verification.Signed ? 1 : 0;
+        result->digest_matches = verification.DigestMatches ? 1 : 0;
+        result->signature_verified = verification.SignatureVerified ? 1 : 0;
+        result->chain_verified = verification.ChainVerified ? 1 : 0;
+        result->root_self_signed = verification.RootSelfSigned ? 1 : 0;
+        result->root_trusted = verification.RootTrusted ? 1 : 0;
+        result->timestamp_present = verification.TimestampPresent ? 1 : 0;
+        result->digest_algorithm =
+            verification.Algorithm == wefe::DigestAlgorithm::Sha256 ? 0 : 1;
+        result->chain_length = verification.Chain.size();
+        std::snprintf(result->signer_subject, sizeof(result->signer_subject), "%s",
+                      verification.SignerSubject.c_str());
+        std::snprintf(result->issuer_subject, sizeof(result->issuer_subject), "%s",
+                      verification.IssuerSubject.c_str());
+        std::snprintf(result->reason, sizeof(result->reason), "%s", verification.Reason.c_str());
+        return WEFE_OK;
+    } catch (const std::exception& exception) {
+        return Fail(error, exception);
+    }
 }
 
 int wefe_verify_signature_digest(const wefe_image* image) {
@@ -905,6 +1218,22 @@ wefe_status_t wefe_add_import_ordinal(wefe_image* image, const char* library, ui
     }
 }
 
+wefe_status_t wefe_add_delay_import(wefe_image* image, const char* library, const char* symbol,
+                                    uint16_t hint, uint32_t* iat_rva, wefe_error** error) {
+    if (image == nullptr || library == nullptr || symbol == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    try {
+        const wefe::Rva rva = image->Image.AddDelayImport(library, symbol, hint);
+        if (iat_rva != nullptr) {
+            *iat_rva = rva;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
 wefe_status_t wefe_add_relocation(wefe_image* image, uint32_t rva, uint8_t type, wefe_error** error) {
     if (image == nullptr) {
         return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
@@ -935,6 +1264,27 @@ wefe_status_t wefe_add_resource(wefe_image* image, uint32_t type, uint32_t name,
     }
 }
 
+wefe_status_t wefe_add_resource_named(wefe_image* image, const char* type, const char* name,
+                                      uint32_t language, const uint8_t* data, size_t size,
+                                      wefe_error** error) {
+    if (image == nullptr || type == nullptr || name == nullptr ||
+        (data == nullptr && size != 0)) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    try {
+        wefe::Bytes buffer;
+        if (data != nullptr && size > 0) {
+            buffer.assign(data, data + size);
+        }
+        image->Image.AddResource(wefe::ResourceIdentifier::FromName(type),
+                                 wefe::ResourceIdentifier::FromName(name), language,
+                                 std::move(buffer));
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
 wefe_status_t wefe_add_tls_callback(wefe_image* image, uint32_t rva, wefe_error** error) {
     if (image == nullptr) {
         return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
@@ -954,6 +1304,58 @@ wefe_status_t wefe_add_guard_cf_function(wefe_image* image, uint32_t rva, wefe_e
     try {
         image->Image.LoadConfig().AddGuardCfFunction(rva);
         image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_remove_guard_cf_function(wefe_image* image, uint32_t rva, int* removed,
+                                            wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        const bool result = image->Image.LoadConfig().RemoveGuardCfFunction(rva);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (removed != nullptr) {
+            *removed = result ? 1 : 0;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_set_guard_cf_function_flags(wefe_image* image, uint32_t rva, uint32_t flags,
+                                               wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        image->Image.LoadConfig().SetGuardCfFunctionFlags(rva, flags);
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_remove_tls_callback(wefe_image* image, uint32_t rva, int* removed,
+                                       wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        const bool result = image->Image.Tls().RemoveCallback(rva);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (removed != nullptr) {
+            *removed = result ? 1 : 0;
+        }
         return WEFE_OK;
     } catch (const wefe::Error& caught) {
         return Fail(error, caught);
@@ -1010,6 +1412,12 @@ void wefe_write_options_init(wefe_write_options* options) {
     options->preserve_overlay = 1;
     options->allow_relayout = 0;
     options->metadata_section_name = ".wefedata";
+    options->preserve_dos_stub = 1;
+    options->update_debug_file_offsets = 1;
+    options->scrub_removed_sections = 1;
+    options->timestamp = 0;
+    options->section_alignment = 0;
+    options->file_alignment = 0;
 }
 
 extern "C++" {
@@ -1023,6 +1431,16 @@ wefe::WriteOptions ToOptions(const wefe_write_options* options) {
         result.AllowRelayout = options->allow_relayout != 0;
         if (options->metadata_section_name != nullptr && options->metadata_section_name[0] != '\0') {
             result.MetadataSectionName = options->metadata_section_name;
+        }
+        result.PreserveDosStub = options->preserve_dos_stub != 0;
+        result.UpdateDebugFileOffsets = options->update_debug_file_offsets != 0;
+        result.ScrubRemovedSections = options->scrub_removed_sections != 0;
+        result.Timestamp = options->timestamp;
+        if (options->section_alignment != 0) {
+            result.SectionAlignment = options->section_alignment;
+        }
+        if (options->file_alignment != 0) {
+            result.FileAlignment = options->file_alignment;
         }
     }
     return result;
@@ -1115,5 +1533,861 @@ const char* wefe_report_message_at(const wefe_report* report, size_t index, int*
 }
 
 void wefe_report_free(wefe_report* report) { delete report; }
+
+const char* wefe_export_module_name(const wefe_image* image) {
+    if (image == nullptr) {
+        return "";
+    }
+    return image->Image.ExportDirectory().ModuleName().c_str();
+}
+
+wefe_status_t wefe_remove_export(wefe_image* image, const char* name, int* removed,
+                                 wefe_error** error) {
+    if (image == nullptr || name == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    try {
+        const bool result = image->Image.ExportDirectory().Remove(name);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (removed != nullptr) {
+            *removed = result ? 1 : 0;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_remove_import_library(wefe_image* image, const char* name, int* removed,
+                                         wefe_error** error) {
+    if (image == nullptr || name == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    try {
+        const bool result = image->Image.ImportDirectory().RemoveLibrary(name);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (removed != nullptr) {
+            *removed = result ? 1 : 0;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+const uint8_t* wefe_resource_data(const wefe_image* image, size_t index, size_t* size) {
+    if (image == nullptr) {
+        return nullptr;
+    }
+    const wefe::Bytes* data = nullptr;
+    std::size_t current = 0;
+    image->Image.ResourceDirectory().Enumerate(
+        [&data, &current, index](const std::vector<wefe::ResourceIdentifier>&,
+                                 const wefe::ResourceDataEntry& entry) {
+            if (current++ == index) {
+                data = &entry.Data;
+            }
+        });
+    if (data == nullptr) {
+        return nullptr;
+    }
+    if (size != nullptr) {
+        *size = data->size();
+    }
+    return data->data();
+}
+
+wefe_status_t wefe_remove_resource(wefe_image* image, uint32_t type, uint32_t name,
+                                   uint32_t language, int* removed, wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        const bool result = image->Image.ResourceDirectory().Remove(
+            wefe::ResourceIdentifier::FromId(type), wefe::ResourceIdentifier::FromId(name),
+            language);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (removed != nullptr) {
+            *removed = result ? 1 : 0;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+const uint8_t* wefe_tls_template(const wefe_image* image, size_t* size) {
+    if (image == nullptr) {
+        return nullptr;
+    }
+    const wefe::Bytes& data = image->Image.Tls().TemplateData();
+    if (size != nullptr) {
+        *size = data.size();
+    }
+    return data.data();
+}
+
+wefe_status_t wefe_set_tls_template(wefe_image* image, const uint8_t* data, size_t size,
+                                    wefe_error** error) {
+    if (image == nullptr || (data == nullptr && size != 0)) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    try {
+        image->Image.Tls().SetTemplateData(size == 0 ? wefe::Bytes{}
+                                                     : wefe::Bytes(data, data + size));
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+uint64_t wefe_guard_cf_check_function(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().GuardCfCheckFunctionPointer();
+}
+
+uint64_t wefe_guard_cf_dispatch_function(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().GuardCfDispatchFunctionPointer();
+}
+
+uint32_t wefe_guard_function_stride(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().GuardFunctionTableStride();
+}
+
+size_t wefe_guard_address_taken_iat_count(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().AddressTakenIatEntries().size();
+}
+
+uint32_t wefe_guard_address_taken_iat_at(const wefe_image* image, size_t index) {
+    if (image == nullptr || index >= image->Image.LoadConfig().AddressTakenIatEntries().size()) {
+        return 0;
+    }
+    return image->Image.LoadConfig().AddressTakenIatEntries()[index];
+}
+
+size_t wefe_guard_long_jump_count(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().LongJumpTargets().size();
+}
+
+uint32_t wefe_guard_long_jump_at(const wefe_image* image, size_t index) {
+    if (image == nullptr || index >= image->Image.LoadConfig().LongJumpTargets().size()) {
+        return 0;
+    }
+    return image->Image.LoadConfig().LongJumpTargets()[index];
+}
+
+size_t wefe_guard_eh_continuation_count(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().EhContinuations().size();
+}
+
+uint32_t wefe_guard_eh_continuation_at(const wefe_image* image, size_t index) {
+    if (image == nullptr || index >= image->Image.LoadConfig().EhContinuations().size()) {
+        return 0;
+    }
+    return image->Image.LoadConfig().EhContinuations()[index];
+}
+
+uint64_t wefe_se_handler_table(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().SafeSehTable();
+}
+
+uint64_t wefe_se_handler_count(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().SafeSehCount();
+}
+
+size_t wefe_safe_seh_handler_count(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().SafeSehHandlers().size();
+}
+
+uint32_t wefe_safe_seh_handler_at(const wefe_image* image, size_t index) {
+    if (image == nullptr || index >= image->Image.LoadConfig().SafeSehHandlers().size()) {
+        return 0;
+    }
+    return image->Image.LoadConfig().SafeSehHandlers()[index];
+}
+
+uint16_t wefe_code_integrity_flags(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().CodeIntegrityInfo().Flags;
+}
+
+uint16_t wefe_code_integrity_catalog(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().CodeIntegrityInfo().Catalog;
+}
+
+uint32_t wefe_code_integrity_catalog_offset(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().CodeIntegrityInfo().CatalogOffset;
+}
+
+size_t wefe_enclave_import_count(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().EnclaveConfig().Imports.size();
+}
+
+uint32_t wefe_enclave_policy_flags(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().EnclaveConfig().PolicyFlags;
+}
+
+uint64_t wefe_enclave_size(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.LoadConfig().EnclaveConfig().EnclaveSize;
+}
+
+size_t wefe_volatile_access_count(const wefe_image* image) {
+    return image == nullptr ? 0
+                            : image->Image.LoadConfig().VolatileMetadataInfo().AccessTable.size();
+}
+
+uint32_t wefe_volatile_access_at(const wefe_image* image, size_t index) {
+    if (image == nullptr) {
+        return 0;
+    }
+    const auto& table = image->Image.LoadConfig().VolatileMetadataInfo().AccessTable;
+    return index < table.size() ? table[index] : 0;
+}
+
+size_t wefe_volatile_range_count(const wefe_image* image) {
+    return image == nullptr ? 0
+                            : image->Image.LoadConfig().VolatileMetadataInfo().InfoRanges.size();
+}
+
+wefe_status_t wefe_volatile_range_at(const wefe_image* image, size_t index, uint32_t* address,
+                                     uint32_t* size) {
+    if (image == nullptr) {
+        return WEFE_ERROR;
+    }
+    const auto& ranges = image->Image.LoadConfig().VolatileMetadataInfo().InfoRanges;
+    if (index >= ranges.size()) {
+        return WEFE_ERROR;
+    }
+    if (address != nullptr) {
+        *address = ranges[index].Address;
+    }
+    if (size != nullptr) {
+        *size = ranges[index].Size;
+    }
+    return WEFE_OK;
+}
+
+size_t wefe_dynamic_relocation_block_count(const wefe_image* image) {
+    return image == nullptr ? 0
+                            : image->Image.LoadConfig().DynamicRelocations().Blocks.size();
+}
+
+wefe_status_t wefe_dynamic_relocation_block_at(const wefe_image* image, size_t index,
+                                               uint64_t* symbol, const uint8_t** fixups,
+                                               size_t* size) {
+    if (image == nullptr) {
+        return WEFE_ERROR;
+    }
+    const auto& blocks = image->Image.LoadConfig().DynamicRelocations().Blocks;
+    if (index >= blocks.size()) {
+        return WEFE_ERROR;
+    }
+    if (symbol != nullptr) {
+        *symbol = blocks[index].Symbol;
+    }
+    if (fixups != nullptr) {
+        *fixups = blocks[index].Fixups.empty() ? nullptr : blocks[index].Fixups.data();
+    }
+    if (size != nullptr) {
+        *size = blocks[index].Fixups.size();
+    }
+    return WEFE_OK;
+}
+
+size_t wefe_unwind_code_count(const wefe_image* image, size_t function_index) {
+    if (image == nullptr) {
+        return 0;
+    }
+    const wefe::ExceptionDirectory& exceptions = image->Image.Exceptions();
+    if (function_index >= exceptions.Count()) {
+        return 0;
+    }
+    const std::optional<wefe::UnwindInfo> info = exceptions.ParseUnwindInfo(
+        image->Image, exceptions.Functions()[function_index].UnwindInfoAddress);
+    return info.has_value() ? info->Codes.size() : 0;
+}
+
+wefe_status_t wefe_unwind_info(const wefe_image* image, size_t function_index, uint8_t* version,
+                               uint8_t* flags, uint8_t* prolog_size, uint8_t* frame_register,
+                               uint8_t* frame_offset, uint32_t* handler_rva, int* handler_kind,
+                               uint32_t* chained_begin, uint32_t* chained_end,
+                               uint32_t* chained_unwind, size_t* scope_count) {
+    if (image == nullptr) {
+        return WEFE_ERROR;
+    }
+    const wefe::ExceptionDirectory& exceptions = image->Image.Exceptions();
+    if (function_index >= exceptions.Count()) {
+        return WEFE_ERROR;
+    }
+    const std::optional<wefe::UnwindInfo> info = exceptions.ParseUnwindInfo(
+        image->Image, exceptions.Functions()[function_index].UnwindInfoAddress);
+    if (!info.has_value()) {
+        return WEFE_ERROR;
+    }
+    if (version != nullptr) *version = info->Version;
+    if (flags != nullptr) *flags = static_cast<uint8_t>(info->Flags);
+    if (prolog_size != nullptr) *prolog_size = info->SizeOfProlog;
+    if (frame_register != nullptr) *frame_register = info->FrameRegister;
+    if (frame_offset != nullptr) *frame_offset = info->FrameOffset;
+    if (handler_rva != nullptr) *handler_rva = info->HandlerRva;
+    if (handler_kind != nullptr) *handler_kind = static_cast<int>(info->HandlerKind);
+    if (chained_begin != nullptr) {
+        *chained_begin = info->ChainedFunction.has_value() ? info->ChainedFunction->BeginAddress : 0;
+    }
+    if (chained_end != nullptr) {
+        *chained_end = info->ChainedFunction.has_value() ? info->ChainedFunction->EndAddress : 0;
+    }
+    if (chained_unwind != nullptr) {
+        *chained_unwind =
+            info->ChainedFunction.has_value() ? info->ChainedFunction->UnwindInfoAddress : 0;
+    }
+    if (scope_count != nullptr) *scope_count = info->Scopes.size();
+    return WEFE_OK;
+}
+
+wefe_status_t wefe_unwind_code_at(const wefe_image* image, size_t function_index,
+                                  size_t code_index, uint8_t* code_offset, uint8_t* opcode,
+                                  uint8_t* opinfo, uint32_t* extra) {
+    if (image == nullptr) {
+        return WEFE_ERROR;
+    }
+    const wefe::ExceptionDirectory& exceptions = image->Image.Exceptions();
+    if (function_index >= exceptions.Count()) {
+        return WEFE_ERROR;
+    }
+    const std::optional<wefe::UnwindInfo> info = exceptions.ParseUnwindInfo(
+        image->Image, exceptions.Functions()[function_index].UnwindInfoAddress);
+    if (!info.has_value() || code_index >= info->Codes.size()) {
+        return WEFE_ERROR;
+    }
+    const wefe::UnwindCode& code = info->Codes[code_index];
+    if (code_offset != nullptr) *code_offset = code.CodeOffset;
+    if (opcode != nullptr) *opcode = static_cast<uint8_t>(code.Opcode);
+    if (opinfo != nullptr) *opinfo = code.OpInfo;
+    if (extra != nullptr) *extra = code.Extra;
+    return WEFE_OK;
+}
+
+wefe_status_t wefe_funcinfo_summary(const wefe_image* image, size_t function_index,
+                                    uint32_t* funcinfo_rva, int32_t* max_state,
+                                    size_t* unwind_map_entries, size_t* try_blocks,
+                                    size_t* catch_handlers, size_t* ip_entries) {
+    if (image == nullptr) {
+        return WEFE_ERROR;
+    }
+    const wefe::ExceptionDirectory& exceptions = image->Image.Exceptions();
+    if (function_index >= exceptions.Count()) {
+        return WEFE_ERROR;
+    }
+    const std::optional<wefe::UnwindInfo> info = exceptions.ParseUnwindInfo(
+        image->Image, exceptions.Functions()[function_index].UnwindInfoAddress);
+    if (!info.has_value() || !info->FuncInfoRecord.has_value()) {
+        return WEFE_ERROR;
+    }
+    const wefe::MsvcFuncInfo& funcInfo = *info->FuncInfoRecord;
+    if (funcinfo_rva != nullptr) *funcinfo_rva = funcInfo.FunctionRva;
+    if (max_state != nullptr) *max_state = funcInfo.MaxState;
+    if (unwind_map_entries != nullptr) *unwind_map_entries = funcInfo.UnwindMap.size();
+    if (try_blocks != nullptr) *try_blocks = funcInfo.TryBlocks.size();
+    if (catch_handlers != nullptr) {
+        std::size_t count = 0;
+        for (const wefe::MsvcTryBlock& block : funcInfo.TryBlocks) {
+            count += block.Handlers.size();
+        }
+        *catch_handlers = count;
+    }
+    if (ip_entries != nullptr) *ip_entries = funcInfo.IpToStateMap.size();
+    return WEFE_OK;
+}
+
+wefe_status_t wefe_try_block_at(const wefe_image* image, size_t function_index,
+                                size_t block_index, int32_t* try_low, int32_t* try_high,
+                                int32_t* catch_high, size_t* handler_count) {
+    if (image == nullptr) {
+        return WEFE_ERROR;
+    }
+    const wefe::ExceptionDirectory& exceptions = image->Image.Exceptions();
+    if (function_index >= exceptions.Count()) {
+        return WEFE_ERROR;
+    }
+    const std::optional<wefe::UnwindInfo> info = exceptions.ParseUnwindInfo(
+        image->Image, exceptions.Functions()[function_index].UnwindInfoAddress);
+    if (!info.has_value() || !info->FuncInfoRecord.has_value() ||
+        block_index >= info->FuncInfoRecord->TryBlocks.size()) {
+        return WEFE_ERROR;
+    }
+    const wefe::MsvcTryBlock& block = info->FuncInfoRecord->TryBlocks[block_index];
+    if (try_low != nullptr) *try_low = block.TryLow;
+    if (try_high != nullptr) *try_high = block.TryHigh;
+    if (catch_high != nullptr) *catch_high = block.CatchHigh;
+    if (handler_count != nullptr) *handler_count = block.Handlers.size();
+    return WEFE_OK;
+}
+
+wefe_status_t wefe_catch_handler_at(const wefe_image* image, size_t function_index,
+                                    size_t block_index, size_t handler_index,
+                                    uint32_t* adjectives, uint32_t* type_rva,
+                                    int32_t* object_offset, uint32_t* handler_rva) {
+    if (image == nullptr) {
+        return WEFE_ERROR;
+    }
+    const wefe::ExceptionDirectory& exceptions = image->Image.Exceptions();
+    if (function_index >= exceptions.Count()) {
+        return WEFE_ERROR;
+    }
+    const std::optional<wefe::UnwindInfo> info = exceptions.ParseUnwindInfo(
+        image->Image, exceptions.Functions()[function_index].UnwindInfoAddress);
+    if (!info.has_value() || !info->FuncInfoRecord.has_value() ||
+        block_index >= info->FuncInfoRecord->TryBlocks.size()) {
+        return WEFE_ERROR;
+    }
+    const wefe::MsvcTryBlock& block = info->FuncInfoRecord->TryBlocks[block_index];
+    if (handler_index >= block.Handlers.size()) {
+        return WEFE_ERROR;
+    }
+    const wefe::MsvcHandler& handler = block.Handlers[handler_index];
+    if (adjectives != nullptr) *adjectives = handler.Adjectives;
+    if (type_rva != nullptr) *type_rva = handler.TypeRva;
+    if (object_offset != nullptr) *object_offset = handler.CatchObjectOffset;
+    if (handler_rva != nullptr) *handler_rva = handler.HandlerRva;
+    return WEFE_OK;
+}
+
+wefe_status_t wefe_scope_entry_at(const wefe_image* image, size_t function_index,
+                                  size_t scope_index, uint32_t* begin, uint32_t* end,
+                                  uint32_t* handler, uint32_t* jump) {
+    if (image == nullptr) {
+        return WEFE_ERROR;
+    }
+    const wefe::ExceptionDirectory& exceptions = image->Image.Exceptions();
+    if (function_index >= exceptions.Count()) {
+        return WEFE_ERROR;
+    }
+    const std::optional<wefe::UnwindInfo> info = exceptions.ParseUnwindInfo(
+        image->Image, exceptions.Functions()[function_index].UnwindInfoAddress);
+    if (!info.has_value() || scope_index >= info->Scopes.size()) {
+        return WEFE_ERROR;
+    }
+    const wefe::ScopeTableEntry& scope = info->Scopes[scope_index];
+    if (begin != nullptr) *begin = scope.BeginAddress;
+    if (end != nullptr) *end = scope.EndAddress;
+    if (handler != nullptr) *handler = scope.HandlerAddress;
+    if (jump != nullptr) *jump = scope.JumpTarget;
+    return WEFE_OK;
+}
+
+int wefe_has_coff_symbols(const wefe_image* image) {
+    return image == nullptr ? 0 : (image->Image.SymbolTable().Present() ? 1 : 0);
+}
+
+size_t wefe_coff_symbol_count(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.SymbolTable().Symbols().size();
+}
+
+wefe_status_t wefe_coff_symbol_at(const wefe_image* image, size_t index, const char** name,
+                                  uint32_t* value, int16_t* section_number, uint16_t* type,
+                                  uint8_t* storage_class, uint8_t* auxiliary_count) {
+    if (image == nullptr || index >= image->Image.SymbolTable().Symbols().size()) {
+        return WEFE_ERROR;
+    }
+    const wefe::CoffSymbol& symbol = image->Image.SymbolTable().Symbols()[index];
+    if (name != nullptr) *name = symbol.Name.c_str();
+    if (value != nullptr) *value = symbol.Value;
+    if (section_number != nullptr) *section_number = symbol.SectionNumber;
+    if (type != nullptr) *type = symbol.Type;
+    if (storage_class != nullptr) *storage_class = symbol.StorageClass;
+    if (auxiliary_count != nullptr) *auxiliary_count = symbol.AuxiliaryCount;
+    return WEFE_OK;
+}
+
+size_t wefe_coff_string_count(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.SymbolTable().Strings().size();
+}
+
+const char* wefe_coff_string_at(const wefe_image* image, size_t index) {
+    if (image == nullptr || index >= image->Image.SymbolTable().Strings().size()) {
+        return "";
+    }
+    return image->Image.SymbolTable().Strings()[index].c_str();
+}
+
+int wefe_clr_il_only(const wefe_image* image) {
+    return image == nullptr ? 0 : (image->Image.Clr().IsIlOnly() ? 1 : 0);
+}
+
+int wefe_clr_strong_name_signed(const wefe_image* image) {
+    return image == nullptr ? 0 : (image->Image.Clr().IsStrongNameSigned() ? 1 : 0);
+}
+
+uint32_t wefe_clr_flags(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.Clr().Header().Flags;
+}
+
+uint32_t wefe_clr_entry_point_token(const wefe_image* image) {
+    return image == nullptr ? 0 : image->Image.Clr().Header().EntryPointToken;
+}
+
+int wefe_signature_state(const wefe_image* image) {
+    if (image == nullptr) {
+        return 0;
+    }
+    switch (image->Image.SignatureStateOf()) {
+    case wefe::SignatureState::Unsigned: return 0;
+    case wefe::SignatureState::DigestMatches: return 1;
+    case wefe::SignatureState::DigestMismatch: return 2;
+    case wefe::SignatureState::InvalidatedByModification: return 3;
+    }
+    return 0;
+}
+
+wefe_status_t wefe_set_guard_flags(wefe_image* image, uint32_t flags, wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        image->Image.LoadConfig().SetGuardFlags(flags);
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_set_guard_function_pointers(wefe_image* image, uint64_t check,
+                                               uint64_t dispatch, wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        image->Image.LoadConfig().SetGuardFunctionPointers(check, dispatch);
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_set_code_integrity(wefe_image* image, uint16_t flags, uint16_t catalog,
+                                      uint32_t catalog_offset, wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        wefe::CodeIntegrity integrity;
+        integrity.Flags = flags;
+        integrity.Catalog = catalog;
+        integrity.CatalogOffset = catalog_offset;
+        image->Image.LoadConfig().SetCodeIntegrity(integrity);
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_set_security_cookie(wefe_image* image, uint64_t cookie, wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        image->Image.LoadConfig().SetSecurityCookie(cookie);
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_add_guard_address_taken_iat(wefe_image* image, uint32_t rva,
+                                               wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        image->Image.LoadConfig().AddAddressTakenIatEntry(rva);
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_remove_guard_address_taken_iat(wefe_image* image, uint32_t rva, int* removed,
+                                                  wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        const bool result = image->Image.LoadConfig().RemoveAddressTakenIatEntry(rva);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (removed != nullptr) {
+            *removed = result ? 1 : 0;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_add_guard_long_jump(wefe_image* image, uint32_t rva, wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        image->Image.LoadConfig().AddLongJumpTarget(rva);
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_remove_guard_long_jump(wefe_image* image, uint32_t rva, int* removed,
+                                          wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        const bool result = image->Image.LoadConfig().RemoveLongJumpTarget(rva);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (removed != nullptr) {
+            *removed = result ? 1 : 0;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_add_guard_eh_continuation(wefe_image* image, uint32_t rva,
+                                             wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        image->Image.LoadConfig().AddEhContinuation(rva);
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_remove_guard_eh_continuation(wefe_image* image, uint32_t rva, int* removed,
+                                                wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        const bool result = image->Image.LoadConfig().RemoveEhContinuation(rva);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (removed != nullptr) {
+            *removed = result ? 1 : 0;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_add_safeseh_handler(wefe_image* image, uint32_t rva, wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        image->Image.LoadConfig().AddSafeSehHandler(rva);
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_remove_safeseh_handler(wefe_image* image, uint32_t rva, int* removed,
+                                          wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        const bool result = image->Image.LoadConfig().RemoveSafeSehHandler(rva);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (removed != nullptr) {
+            *removed = result ? 1 : 0;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_set_unwind_range(wefe_image* image, uint32_t begin, uint32_t end, int* updated,
+                                    wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        const bool result = image->Image.Exceptions().SetFunctionRange(begin, end);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (updated != nullptr) {
+            *updated = result ? 1 : 0;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_add_unwind(wefe_image* image, uint32_t begin, uint32_t end,
+                              const uint8_t* info, size_t size, wefe_error** error) {
+    if (image == nullptr || (info == nullptr && size != 0)) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    try {
+        image->Image.Exceptions().AddFunction(
+            begin, end, size == 0 ? wefe::Bytes{} : wefe::Bytes(info, info + size));
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_remove_unwind(wefe_image* image, uint32_t begin, int* removed,
+                                 wefe_error** error) {
+    if (image == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "image is required");
+    }
+    try {
+        const bool result = image->Image.Exceptions().RemoveFunction(begin);
+        if (result) {
+            image->Image.MarkModified();
+        }
+        if (removed != nullptr) {
+            *removed = result ? 1 : 0;
+        }
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_replace_section_data(wefe_image* image, const char* name,
+                                        const uint8_t* data, size_t size, wefe_error** error) {
+    if (image == nullptr || name == nullptr || (data == nullptr && size != 0)) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    try {
+        const bool replaced = image->Image.ReplaceSectionData(
+            name, size == 0 ? wefe::Bytes{} : wefe::Bytes(data, data + size));
+        if (!replaced) {
+            return Fail(error, static_cast<int>(wefe::ErrorCode::NotFound),
+                        std::string("section '") + name + "' does not exist");
+        }
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_set_section_characteristics(wefe_image* image, const char* name,
+                                               uint32_t characteristics, wefe_error** error) {
+    if (image == nullptr || name == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    try {
+        wefe::Section* section = image->Image.FindSection(name);
+        if (section == nullptr) {
+            return Fail(error, static_cast<int>(wefe::ErrorCode::NotFound),
+                        std::string("section '") + name + "' does not exist");
+        }
+        section->SetCharacteristics(static_cast<wefe::SectionCharacteristics>(characteristics));
+        image->Image.MarkModified();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_serialize_mapped(const wefe_image* image, const wefe_write_options* options,
+                                    uint8_t** data, size_t* size, wefe_error** error) {
+    if (image == nullptr || data == nullptr || size == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    *data = nullptr;
+    *size = 0;
+    try {
+        const wefe::Bytes mapped = image->Image.MappedImage(ToOptions(options));
+        auto* buffer = new (std::nothrow) uint8_t[mapped.size()];
+        if (buffer == nullptr) {
+            return Fail(error, static_cast<int>(wefe::ErrorCode::InternalFailure),
+                        "allocation failed");
+        }
+        std::memcpy(buffer, mapped.data(), mapped.size());
+        *data = buffer;
+        *size = mapped.size();
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    } catch (const std::exception& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_transaction_begin(wefe_image* image, wefe_transaction** out,
+                                     wefe_error** error) {
+    if (image == nullptr || out == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument), "invalid argument");
+    }
+    *out = nullptr;
+    try {
+        auto* transaction = new (std::nothrow) wefe_transaction(image->Image);
+        if (transaction == nullptr) {
+            return Fail(error, static_cast<int>(wefe::ErrorCode::InternalFailure),
+                        "allocation failed");
+        }
+        *out = transaction;
+        return WEFE_OK;
+    } catch (const wefe::Error& caught) {
+        return Fail(error, caught);
+    } catch (const std::exception& caught) {
+        return Fail(error, caught);
+    }
+}
+
+wefe_status_t wefe_transaction_commit(wefe_transaction* transaction, wefe_error** error) {
+    if (transaction == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument),
+                    "transaction is required");
+    }
+    transaction->Transaction.Commit();
+    return WEFE_OK;
+}
+
+wefe_status_t wefe_transaction_rollback(wefe_transaction* transaction, wefe_error** error) {
+    if (transaction == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument),
+                    "transaction is required");
+    }
+    transaction->Transaction.Rollback();
+    return WEFE_OK;
+}
+
+void wefe_transaction_free(wefe_transaction* transaction) { delete transaction; }
 
 } // extern "C"
