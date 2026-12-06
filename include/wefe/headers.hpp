@@ -17,6 +17,7 @@ inline constexpr std::uint16_t OptionalHeader32Magic = 0x010B;
 inline constexpr std::uint16_t OptionalHeader32PlusMagic = 0x020B;
 inline constexpr std::size_t DosHeaderSize = 0x40;
 inline constexpr std::size_t CoffHeaderSize = 20;
+inline constexpr std::size_t OptionalHeader32Size = 96;
 inline constexpr std::size_t OptionalHeader32PlusSize = 112;
 inline constexpr std::size_t SectionHeaderSize = 40;
 inline constexpr std::size_t DataDirectoryEntrySize = 8;
@@ -133,6 +134,11 @@ struct OptionalHeader {
     }
 
     [[nodiscard]] bool IsPe32Plus() const noexcept { return Magic == OptionalHeader32PlusMagic; }
+
+    // Size of the fixed part of the optional header, before the data directories.
+    [[nodiscard]] std::size_t FixedSize() const noexcept {
+        return IsPe32Plus() ? OptionalHeader32PlusSize : OptionalHeader32Size;
+    }
 
     [[nodiscard]] Va EntryPointVa() const noexcept {
         return ImageBase + AddressOfEntryPoint;

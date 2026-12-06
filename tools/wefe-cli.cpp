@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <optional>
@@ -36,13 +37,17 @@ void PrintUsage() {
         "  certs       certificate table and authenticode digest\n"
         "  verify      authenticode digest, rsa signature and certificate chain\n"
         "  clr         clr runtime header, metadata streams and module\n"
+        "  pinvoke     audit P/Invoke declarations against native DLL exports\n"
         "  delay       delay load import descriptors\n"
         "  bound       bound import descriptors\n"
         "  coff        coff symbol and string tables\n"
         "  validate    run the validation suite\n"
         "\n"
         "options:\n"
-        "  --json      machine readable output where supported\n",
+        "  --json              machine readable output where supported\n"
+        "  --native-dir <dir>  extra native module directory (pinvoke, repeatable)\n"
+        "  --no-system         do not add System32 or PATH (pinvoke)\n"
+        "  --no-forwarders     do not follow export forwarders (pinvoke)\n",
         std::string(LibraryVersion).c_str());
 }
 
@@ -571,6 +576,328 @@ void PrintClr(const PeImage& image) {
     }
 }
 
+std::string PInvokeMethodName(const PInvokeDeclaration& declaration) {
+    return declaration.ManagedType.empty()
+               ? declaration.ManagedMethod
+               : declaration.ManagedType + "." + declaration.ManagedMethod;
+}
+
+std::string PInvokeParameters(const PInvokeDeclaration& declaration) {
+    std::string text = "(";
+    for (std::size_t index = 0; index < declaration.ParameterTypes.size(); ++index) {
+        if (index != 0) {
+            text += ", ";
+        }
+        text += declaration.ParameterTypes[index];
+    }
+    text += ")";
+    return text;
+}
+
+std::string EnvironmentValue(const char* name) {
+#ifdef _WIN32
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, name) == 0 && value != nullptr) {
+        std::string result(value);
+        std::free(value);
+        return result;
+    }
+    return {};
+#else
+    const char* value = std::getenv(name);
+    return value != nullptr ? std::string(value) : std::string();
+#endif
+}
+
+std::string JsonQuote(std::string_view text) {
+    std::string out = "\"";
+    for (const char raw : text) {
+        const auto character = static_cast<unsigned char>(raw);
+        switch (character) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (character < 0x20) {
+                    char buffer[8] = {};
+                    std::snprintf(buffer, sizeof(buffer), "\\u%04x",
+                                  static_cast<unsigned>(character));
+                    out += buffer;
+                } else {
+                    out += static_cast<char>(character);
+                }
+                break;
+        }
+    }
+    out += '"';
+    return out;
+}
+
+void PrintPInvokeReport(const PInvokeReport& report) {
+    std::printf("target            %s\n", std::string(ToString(report.TargetArchitecture)).c_str());
+    std::printf("declarations      %zu\n", report.Declarations.size());
+
+    if (!report.Modules.empty()) {
+        std::printf("\nmodules:\n");
+        for (const PInvokeNativeModule& module : report.Modules) {
+            if (module.Found) {
+                std::printf("  %-24s %-10s %s\n", module.Name.c_str(),
+                            std::string(ToString(module.MachineType)).c_str(),
+                            module.Path.c_str());
+            } else {
+                std::printf("  %-24s missing\n", module.Name.c_str());
+            }
+        }
+    }
+
+    if (!report.Bindings.empty()) {
+        std::printf("\nbindings:\n");
+        for (const PInvokeBinding& binding : report.Bindings) {
+            const char* status = !binding.Resolved
+                                     ? "missing"
+                                     : (binding.ArchitectureCompatible ? "ok" : "arch");
+            const PInvokeDeclaration& declaration = binding.Declaration;
+            std::printf("  [%-7s] %-46s -> %s!%s", status,
+                        PInvokeMethodName(declaration).c_str(), declaration.Module.c_str(),
+                        declaration.EntryPoint.c_str());
+            if (binding.Resolved) {
+                std::printf(" %s -> %s", PInvokeParameters(declaration).c_str(),
+                            declaration.ReturnType.empty() ? "?" : declaration.ReturnType.c_str());
+            }
+            if (binding.Forwarded) {
+                std::printf(" [forwarded to %s]", binding.ForwarderTarget.c_str());
+            }
+            if (!binding.Note.empty()) {
+                std::printf(" (%s)", binding.Note.c_str());
+            }
+            std::printf("\n");
+        }
+    }
+
+    std::printf("\nissues:\n");
+    if (report.Issues.empty()) {
+        std::printf("  none\n");
+    } else {
+        for (const PInvokeIssue& issue : report.Issues) {
+            std::printf("  %-7s %-24s %s\n", std::string(ToString(issue.Severity)).c_str(),
+                        issue.Code.c_str(), issue.Message.c_str());
+        }
+    }
+
+    std::size_t resolved = 0;
+    for (const PInvokeBinding& binding : report.Bindings) {
+        if (binding.Resolved) {
+            ++resolved;
+        }
+    }
+    std::printf("\nsummary           %zu/%zu resolved, %zu error(s), %zu warning(s)\n", resolved,
+                report.Bindings.size(), report.ErrorCount(), report.WarningCount());
+}
+
+void PrintPInvokeJson(const PInvokeReport& report) {
+    std::string out;
+    out.reserve(8192);
+    out += "{\n  \"targetArchitecture\": ";
+    out += JsonQuote(ToString(report.TargetArchitecture));
+    out += ",\n  \"ok\": ";
+    out += report.Ok() ? "true" : "false";
+
+    out += ",\n  \"declarations\": [";
+    for (std::size_t index = 0; index < report.Declarations.size(); ++index) {
+        const PInvokeDeclaration& declaration = report.Declarations[index];
+        if (index != 0) {
+            out += ',';
+        }
+        out += "\n    {\"managedType\": ";
+        out += JsonQuote(declaration.ManagedType);
+        out += ", \"managedMethod\": ";
+        out += JsonQuote(declaration.ManagedMethod);
+        out += ", \"module\": ";
+        out += JsonQuote(declaration.Module);
+        out += ", \"entryPoint\": ";
+        out += JsonQuote(declaration.EntryPoint);
+        out += ", \"callingConvention\": ";
+        out += JsonQuote(ToString(declaration.CallingConvention));
+        out += ", \"charSet\": ";
+        out += JsonQuote(ToString(declaration.CharSet));
+        out += ", \"noMangle\": ";
+        out += declaration.NoMangle ? "true" : "false";
+        out += ", \"supportsLastError\": ";
+        out += declaration.SupportsLastError ? "true" : "false";
+        out += ", \"byOrdinal\": ";
+        out += declaration.ByOrdinal ? "true" : "false";
+        out += ", \"ordinal\": ";
+        out += std::to_string(declaration.Ordinal);
+        out += ", \"parameterCount\": ";
+        out += std::to_string(declaration.ParameterCount);
+        out += ", \"returnType\": ";
+        out += JsonQuote(declaration.ReturnType);
+        out += ", \"parameterTypes\": [";
+        for (std::size_t parameter = 0; parameter < declaration.ParameterTypes.size();
+             ++parameter) {
+            if (parameter != 0) {
+                out += ", ";
+            }
+            out += JsonQuote(declaration.ParameterTypes[parameter]);
+        }
+        out += "], \"signatureValid\": ";
+        out += declaration.SignatureValid ? "true" : "false";
+        out += "}";
+    }
+    out += "\n  ],\n  \"modules\": [";
+
+    for (std::size_t index = 0; index < report.Modules.size(); ++index) {
+        const PInvokeNativeModule& module = report.Modules[index];
+        if (index != 0) {
+            out += ',';
+        }
+        out += "\n    {\"name\": ";
+        out += JsonQuote(module.Name);
+        out += ", \"path\": ";
+        out += JsonQuote(module.Path);
+        out += ", \"found\": ";
+        out += module.Found ? "true" : "false";
+        out += ", \"parsed\": ";
+        out += module.Parsed ? "true" : "false";
+        out += ", \"machine\": ";
+        out += JsonQuote(ToString(module.MachineType));
+        out += ", \"error\": ";
+        out += JsonQuote(module.Error);
+        out += "}";
+    }
+    out += "\n  ],\n  \"bindings\": [";
+
+    for (std::size_t index = 0; index < report.Bindings.size(); ++index) {
+        const PInvokeBinding& binding = report.Bindings[index];
+        if (index != 0) {
+            out += ',';
+        }
+        out += "\n    {\"declaration\": ";
+        out += std::to_string(index);
+        out += ", \"resolved\": ";
+        out += binding.Resolved ? "true" : "false";
+        out += ", \"resolvedExport\": ";
+        out += JsonQuote(binding.ResolvedExport);
+        out += ", \"forwarded\": ";
+        out += binding.Forwarded ? "true" : "false";
+        out += ", \"forwarderTarget\": ";
+        out += JsonQuote(binding.ForwarderTarget);
+        out += ", \"architectureCompatible\": ";
+        out += binding.ArchitectureCompatible ? "true" : "false";
+        out += ", \"modulePath\": ";
+        out += JsonQuote(binding.ModulePath);
+        out += ", \"note\": ";
+        out += JsonQuote(binding.Note);
+        out += "}";
+    }
+    out += "\n  ],\n  \"issues\": [";
+
+    for (std::size_t index = 0; index < report.Issues.size(); ++index) {
+        const PInvokeIssue& issue = report.Issues[index];
+        if (index != 0) {
+            out += ',';
+        }
+        out += "\n    {\"severity\": ";
+        out += JsonQuote(ToString(issue.Severity));
+        out += ", \"code\": ";
+        out += JsonQuote(issue.Code);
+        out += ", \"message\": ";
+        out += JsonQuote(issue.Message);
+        out += ", \"module\": ";
+        out += JsonQuote(issue.Module);
+        out += ", \"managedMethod\": ";
+        out += JsonQuote(issue.ManagedMethod);
+        out += "}";
+    }
+    out += "\n  ]\n}\n";
+    std::printf("%s", out.c_str());
+}
+
+int RunPInvoke(int argc, char** argv) {
+    if (argc < 3) {
+        PrintUsage();
+        return 2;
+    }
+    const std::string path = argv[2];
+    PInvokeAuditOptions options;
+    const std::filesystem::path assemblyPath(path);
+    if (!assemblyPath.parent_path().empty()) {
+        options.SearchDirectories.push_back(assemblyPath.parent_path());
+    }
+
+    bool searchSystem = true;
+    bool json = false;
+    for (int index = 3; index < argc; ++index) {
+        const std::string_view argument = argv[index];
+        if (argument == "--native-dir") {
+            if (index + 1 >= argc) {
+                std::fprintf(stderr, "--native-dir needs a directory\n");
+                return 2;
+            }
+            options.SearchDirectories.emplace_back(argv[++index]);
+        } else if (argument == "--no-system") {
+            searchSystem = false;
+        } else if (argument == "--json") {
+            json = true;
+        } else if (argument == "--no-forwarders") {
+            options.FollowForwarders = false;
+        } else {
+            std::fprintf(stderr, "unknown pinvoke option '%s'\n", std::string(argument).c_str());
+            return 2;
+        }
+    }
+
+    if (searchSystem) {
+        const std::string root = EnvironmentValue("SystemRoot");
+        if (!root.empty()) {
+            options.SearchDirectories.emplace_back(std::filesystem::path(root) / "System32");
+        }
+        const std::string pathVariable = EnvironmentValue("PATH");
+        if (!pathVariable.empty()) {
+#ifdef _WIN32
+            constexpr char separator = ';';
+#else
+            constexpr char separator = ':';
+#endif
+            const std::string& paths = pathVariable;
+            std::size_t begin = 0;
+            while (begin <= paths.size()) {
+                const std::size_t end = paths.find(separator, begin);
+                const std::string entry = paths.substr(
+                    begin, end == std::string::npos ? std::string::npos : end - begin);
+                if (!entry.empty()) {
+                    options.SearchDirectories.emplace_back(entry);
+                }
+                if (end == std::string::npos) {
+                    break;
+                }
+                begin = end + 1;
+            }
+        }
+    }
+
+    try {
+        const PeImage assembly = PeImage::FromFile(path);
+        const PInvokeReport report = AuditPInvokes(assembly, options);
+        if (json) {
+            PrintPInvokeJson(report);
+        } else {
+            PrintPInvokeReport(report);
+        }
+        return report.Ok() ? 0 : 1;
+    } catch (const Error& error) {
+        std::fprintf(stderr, "error: %s (%s)\n", error.what(),
+                     std::string(wefe::ToString(error.Code())).c_str());
+        return 1;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "error: %s\n", error.what());
+        return 1;
+    }
+}
+
 int RunValidate(const PeImage& image) {
     const ValidationReport report = image.Validate();
     std::printf("%s\n", report.ToString().c_str());
@@ -595,6 +922,9 @@ int main(int argc, char** argv) {
     if (command == "version" || command == "--version") {
         std::printf("wefe %s\n", std::string(LibraryVersion).c_str());
         return 0;
+    }
+    if (command == "pinvoke") {
+        return RunPInvoke(argc, argv);
     }
 
     try {

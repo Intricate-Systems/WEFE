@@ -36,7 +36,7 @@ for (const std::string& warning : image.Warnings()) {
 image.Dos();                     // DOS header
 image.DosStub();                 // bytes before the PE signature
 image.Coff();                    // COFF header
-image.Optional();                // PE32+ optional header
+image.Optional();                // optional header (PE32 or PE32+)
 image.Rich();                    // Rich header
 image.Sections();                // const std::vector<Section>&
 image.FindSection(".text");      // Section* or nullptr
@@ -177,6 +177,36 @@ if (typeDefs != nullptr) {
 
 `SetCell`, `AddRow`, `AddString`, `AddBlob` and `AddGuid` edit the model. `SerializeMetadata`
 throws when a table has rows but no schema, so a partly understood table is never written back.
+
+## P/Invoke audit
+
+`ReadPInvokeDeclarations` joins the `ImplMap`, `MethodDef`, `ModuleRef` and `TypeDef` tables and
+decodes the managed method signature. `AuditPInvokes` then resolves each module from the supplied
+directories and checks the export. No DLL is loaded, so this works on files for another machine.
+
+```cpp
+wefe::PInvokeAuditOptions options;
+options.SearchDirectories.push_back("build/native");
+const wefe::PInvokeReport report = wefe::AuditPInvokes(image, options);
+for (const wefe::PInvokeBinding& binding : report.Bindings) {
+    if (!binding.Resolved) {
+        // report.Issues carries export.missing or module.missing with the managed method name.
+    }
+}
+return report.Ok() ? 0 : 1;
+```
+
+Exports are matched case-sensitively, as the loader does. When `ExactSpelling` is false (the
+`NoMangle` bit is clear), the audit also tries the `A` or `W` suffix selected by `CharSet`, after
+the exact name, matching the runtime's unmangled-first search order. Ordinal imports use the
+absolute export ordinal. Forwarders are followed one level when the target module is available;
+an API set that has no file is reported as a warning, not a failure. Architecture is checked
+against the assembly's target: AnyCPU accepts a native module of any width, while an x64 assembly
+with an x86 module is an error.
+
+The report separates declarations, resolved modules, bindings and issues. `ErrorCount()` counts
+only `PInvokeSeverity::Error`; warnings cover unreadable managed signatures and forwarder targets
+that cannot be inspected. The CLI exposes the same data with `wefe pinvoke` and `--json`.
 
 ## Authenticode
 

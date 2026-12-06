@@ -9,11 +9,14 @@ set(WEFE_TEST_SOURCES
     test_validation.cpp
     test_capi.cpp
     test_extended.cpp
+    test_pinvoke.cpp
     test_fuzz.cpp)
 
 add_executable(wefe_tests ${WEFE_TEST_SOURCES})
 target_link_libraries(wefe_tests PRIVATE WEFE::wefe)
 target_include_directories(wefe_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(wefe_tests PRIVATE
+    WEFE_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 set_target_properties(wefe_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 
 if(MSVC)

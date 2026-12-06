@@ -13,6 +13,7 @@ cmake-build-*/
 *.ilk
 *.exe
 *.dll
+!tests/fixtures/*.dll
 *.so
 *.dylib
 compile_commands.json

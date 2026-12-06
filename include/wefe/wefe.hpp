@@ -21,6 +21,7 @@
 #include "wefe/instrumentation.hpp"
 #include "wefe/limits.hpp"
 #include "wefe/loadconfig.hpp"
+#include "wefe/pinvoke.hpp"
 #include "wefe/relocations.hpp"
 #include "wefe/resources.hpp"
 #include "wefe/section.hpp"

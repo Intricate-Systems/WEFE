@@ -26,6 +26,10 @@ struct wefe_report {
     std::vector<std::string> Messages;
 };
 
+struct wefe_pinvoke_report {
+    wefe::PInvokeReport Report;
+};
+
 struct wefe_transaction {
     explicit wefe_transaction(wefe::PeImage& image) : Transaction(image) {}
     wefe::ImageTransaction Transaction;
@@ -73,6 +77,13 @@ wefe_status_t Fail(wefe_error** out, const std::exception& error) {
 
 std::string ResourceIdToString(const wefe::ResourceIdentifier& id) {
     return id.ToString();
+}
+
+void CopyText(char* destination, std::size_t size, const std::string& text) {
+    if (destination == nullptr || size == 0) {
+        return;
+    }
+    std::snprintf(destination, size, "%s", text.c_str());
 }
 
 } // namespace
@@ -1025,6 +1036,112 @@ wefe_status_t wefe_clr_serialize_metadata(const wefe_image* image, uint8_t** dat
         return Fail(error, exception);
     }
 }
+
+wefe_status_t wefe_pinvoke_audit(const wefe_image* image, const char* const* search_directories,
+                                 size_t search_directory_count, wefe_pinvoke_report** out,
+                                 wefe_error** error) {
+    if (image == nullptr || out == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument),
+                    "image and output are required");
+    }
+    *out = nullptr;
+    if (search_directory_count != 0 && search_directories == nullptr) {
+        return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument),
+                    "search directory array is null");
+    }
+    try {
+        wefe::PInvokeAuditOptions options;
+        for (size_t index = 0; index < search_directory_count; ++index) {
+            if (search_directories[index] != nullptr && search_directories[index][0] != '\0') {
+                options.SearchDirectories.emplace_back(search_directories[index]);
+            }
+        }
+        const wefe::PInvokeReport result = wefe::AuditPInvokes(image->Image, options);
+        auto* report = new (std::nothrow) wefe_pinvoke_report();
+        if (report == nullptr) {
+            return Fail(error, static_cast<int>(wefe::ErrorCode::LimitExceeded), "out of memory");
+        }
+        report->Report = result;
+        *out = report;
+        return WEFE_OK;
+    } catch (const std::exception& exception) {
+        return Fail(error, exception);
+    }
+}
+
+size_t wefe_pinvoke_binding_count(const wefe_pinvoke_report* report) {
+    return report == nullptr ? 0 : report->Report.Bindings.size();
+}
+
+wefe_status_t wefe_pinvoke_binding_at(const wefe_pinvoke_report* report, size_t index,
+                                      wefe_pinvoke_binding* out) {
+    if (report == nullptr || out == nullptr || index >= report->Report.Bindings.size()) {
+        return WEFE_ERROR;
+    }
+    const wefe::PInvokeBinding& binding = report->Report.Bindings[index];
+    const wefe::PInvokeDeclaration& declaration = binding.Declaration;
+    std::memset(out, 0, sizeof(*out));
+    CopyText(out->managed_type, sizeof(out->managed_type), declaration.ManagedType);
+    CopyText(out->managed_method, sizeof(out->managed_method), declaration.ManagedMethod);
+    CopyText(out->module, sizeof(out->module), declaration.Module);
+    CopyText(out->entry_point, sizeof(out->entry_point), declaration.EntryPoint);
+    CopyText(out->resolved_export, sizeof(out->resolved_export), binding.ResolvedExport);
+    CopyText(out->forwarder, sizeof(out->forwarder), binding.ForwarderTarget);
+    CopyText(out->note, sizeof(out->note), binding.Note);
+    CopyText(out->return_type, sizeof(out->return_type), declaration.ReturnType);
+    out->mapping_flags = declaration.MappingFlags;
+    out->ordinal = declaration.Ordinal;
+    out->parameter_count = declaration.ParameterCount;
+    out->resolved = binding.Resolved ? 1 : 0;
+    out->by_ordinal = declaration.ByOrdinal ? 1 : 0;
+    out->forwarded = binding.Forwarded ? 1 : 0;
+    out->architecture_compatible = binding.ArchitectureCompatible ? 1 : 0;
+    out->signature_valid = declaration.SignatureValid ? 1 : 0;
+    out->supports_last_error = declaration.SupportsLastError ? 1 : 0;
+    out->no_mangle = declaration.NoMangle ? 1 : 0;
+    out->calling_convention = static_cast<int>(declaration.CallingConvention);
+    out->charset = static_cast<int>(declaration.CharSet);
+    return WEFE_OK;
+}
+
+size_t wefe_pinvoke_issue_count(const wefe_pinvoke_report* report) {
+    return report == nullptr ? 0 : report->Report.Issues.size();
+}
+
+wefe_status_t wefe_pinvoke_issue_at(const wefe_pinvoke_report* report, size_t index,
+                                    wefe_pinvoke_issue* out) {
+    if (report == nullptr || out == nullptr || index >= report->Report.Issues.size()) {
+        return WEFE_ERROR;
+    }
+    const wefe::PInvokeIssue& issue = report->Report.Issues[index];
+    std::memset(out, 0, sizeof(*out));
+    out->severity = static_cast<int>(issue.Severity);
+    CopyText(out->code, sizeof(out->code), issue.Code);
+    CopyText(out->message, sizeof(out->message), issue.Message);
+    CopyText(out->module, sizeof(out->module), issue.Module);
+    CopyText(out->managed_method, sizeof(out->managed_method), issue.ManagedMethod);
+    return WEFE_OK;
+}
+
+int wefe_pinvoke_ok(const wefe_pinvoke_report* report) {
+    return report != nullptr && report->Report.Ok() ? 1 : 0;
+}
+
+int wefe_pinvoke_target_architecture(const wefe_pinvoke_report* report) {
+    if (report == nullptr) {
+        return 4;
+    }
+    switch (report->Report.TargetArchitecture) {
+        case wefe::PInvokeTargetArch::AnyCpu: return 0;
+        case wefe::PInvokeTargetArch::X86: return 1;
+        case wefe::PInvokeTargetArch::X64: return 2;
+        case wefe::PInvokeTargetArch::Arm64: return 3;
+        case wefe::PInvokeTargetArch::Unknown: return 4;
+    }
+    return 4;
+}
+
+void wefe_pinvoke_report_free(wefe_pinvoke_report* report) { delete report; }
 
 void wefe_authenticode_result_init(wefe_authenticode_result* result) {
     if (result == nullptr) {

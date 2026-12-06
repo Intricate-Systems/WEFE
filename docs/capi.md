@@ -103,6 +103,28 @@ if (verification.signature_verified && verification.chain_verified) {
 attributes and the certificate chain. `root_der` is an optional DER trust anchor; without one,
 `chain_verified` reports the cryptographic chain and `root_trusted` stays 0.
 
+## P/Invoke audit
+
+```c
+const char* directories[] = {"build/native", "C:/Windows/System32"};
+wefe_pinvoke_report* report = NULL;
+if (wefe_pinvoke_audit(image, directories, 2, &report, &error) == WEFE_OK) {
+    for (size_t i = 0; i < wefe_pinvoke_binding_count(report); ++i) {
+        wefe_pinvoke_binding binding;
+        if (wefe_pinvoke_binding_at(report, i, &binding) == WEFE_OK && !binding.resolved) {
+            /* binding.managed_method and binding.entry_point name the broken declaration */
+        }
+    }
+    int ok = wefe_pinvoke_ok(report);
+    wefe_pinvoke_report_free(report);
+}
+```
+
+The C report exposes the same bindings as the C++ API: resolution, ordinal, forwarder, architecture
+and signature flags, plus the calling convention and charset as the raw enum values. Return types
+are truncated into a fixed buffer and parameter types are not exposed; use the C++ API when you
+need the full managed signature. Issue severity is 0 for info, 1 for warning and 2 for error.
+
 ## Modification
 
 ```c

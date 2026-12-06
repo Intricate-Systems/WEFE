@@ -152,7 +152,7 @@ public:
     [[nodiscard]] std::uint64_t OptionalHeaderOffset() const noexcept { return CoffHeaderOffset() + CoffHeaderSize; }
 
     [[nodiscard]] std::uint64_t DataDirectoryOffset() const noexcept {
-        return OptionalHeaderOffset() + OptionalHeader32PlusSize;
+        return OptionalHeaderOffset() + m_OptionalHeader.FixedSize();
     }
 
     [[nodiscard]] std::uint64_t SectionTableOffset() const noexcept {

@@ -228,3 +228,45 @@ TEST(capi_authenticode_and_clr_helpers) {
 
     wefe_image_free(image);
 }
+
+TEST(capi_pinvoke_audit) {
+    const std::filesystem::path fixture =
+        std::filesystem::path(WEFE_TEST_FIXTURE_DIR) / "PInvokeSample.dll";
+    if (!std::filesystem::is_regular_file(fixture)) {
+        return;
+    }
+    wefe_image* image = nullptr;
+    wefe_error* error = nullptr;
+    ASSERT_EQ(wefe_image_open(fixture.string().c_str(), &image, &error), WEFE_OK);
+    ASSERT_TRUE(image != nullptr);
+
+    if (!std::filesystem::is_directory("C:/Windows/System32")) {
+        wefe_image_free(image);
+        return;
+    }
+    const char* directories[] = {"C:/Windows/System32"};
+    wefe_pinvoke_report* report = nullptr;
+    ASSERT_EQ(wefe_pinvoke_audit(image, directories, 1, &report, &error), WEFE_OK);
+    ASSERT_TRUE(report != nullptr);
+    EXPECT_EQ(wefe_pinvoke_binding_count(report), static_cast<size_t>(5));
+    EXPECT_EQ(wefe_pinvoke_ok(report), 0);
+    EXPECT_EQ(wefe_pinvoke_target_architecture(report), 0);
+
+    wefe_pinvoke_binding binding{};
+    ASSERT_EQ(wefe_pinvoke_binding_at(report, 0, &binding), WEFE_OK);
+    EXPECT_EQ(std::string(binding.managed_method), std::string("GetModuleHandleW"));
+    EXPECT_EQ(std::string(binding.module), std::string("kernel32.dll"));
+    EXPECT_EQ(binding.resolved, 1);
+    EXPECT_EQ(binding.charset, 4);
+    EXPECT_EQ(binding.supports_last_error, 1);
+    EXPECT_EQ(binding.parameter_count, 1u);
+
+    ASSERT_TRUE(wefe_pinvoke_issue_count(report) >= static_cast<size_t>(3));
+    wefe_pinvoke_issue issue{};
+    ASSERT_EQ(wefe_pinvoke_issue_at(report, 0, &issue), WEFE_OK);
+    EXPECT_EQ(issue.severity, 2);
+    EXPECT_TRUE(std::string(issue.code).find("missing") != std::string::npos);
+
+    wefe_pinvoke_report_free(report);
+    wefe_image_free(image);
+}

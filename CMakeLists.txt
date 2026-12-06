@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(WEFE
     VERSION 1.0.0
-    DESCRIPTION "Windows Executable Format Explorer - PE32+ binary engineering and instrumentation"
+    DESCRIPTION "Windows Executable Format Explorer - PE32/PE32+ binary engineering and instrumentation"
     HOMEPAGE_URL "https://github.com/Intricate-Systems/WEFE"
     LANGUAGES C CXX)
 
@@ -45,6 +45,7 @@ set(WEFE_SOURCES
     src/certificates.cpp
     src/authenticode.cpp
     src/clr.cpp
+    src/pinvoke.cpp
     src/writer.cpp
     src/validation.cpp
     src/instrumentation.cpp
@@ -76,6 +77,7 @@ set(WEFE_PUBLIC_HEADERS
     include/wefe/certificates.hpp
     include/wefe/authenticode.hpp
     include/wefe/clr.hpp
+    include/wefe/pinvoke.hpp
     include/wefe/transaction.hpp
     include/wefe/x64.hpp
     include/wefe/instrumentation.hpp

@@ -1,3 +1,5 @@
+#include <filesystem>
+
 #include "helpers.hpp"
 #include "samples.hpp"
 #include "test_framework.hpp"
@@ -62,11 +64,14 @@ TEST(headers_rva_offset_mapping) {
     EXPECT_EQ(image.ReadU8Rva(text->VirtualAddress()), 0x48);
 }
 
-TEST(headers_reject_non_pe32_plus) {
-    Bytes sample = test::SampleExecutable();
-    const test::ImageOffsets offsets = test::Locate(sample);
-    test::WriteU16(sample, offsets.Optional, OptionalHeader32Magic);
-    EXPECT_THROWS_CODE(PeImage::FromBytes(sample), ErrorCode::UnsupportedFormat);
+TEST(headers_parse_pe32_read_only) {
+    // WEFE reads PE32 images (most managed assemblies) but serializes PE32+ only.
+    const PeImage image = PeImage::FromFile(
+        std::filesystem::path(WEFE_TEST_FIXTURE_DIR) / "PInvokeSample.dll");
+    EXPECT_TRUE(image.IsValid());
+    EXPECT_FALSE(image.IsPe32Plus());
+    EXPECT_EQ(image.MachineType(), Machine::I386);
+    EXPECT_TRUE(image.Clr().Parsed());
 }
 
 TEST(headers_reject_invalid_signatures) {

@@ -293,6 +293,58 @@ WEFE_API int wefe_clr_strong_name_signed(const wefe_image* image);
 WEFE_API uint32_t wefe_clr_flags(const wefe_image* image);
 WEFE_API uint32_t wefe_clr_entry_point_token(const wefe_image* image);
 
+/* ---- p/invoke audit ----------------------------------------------------------------- */
+
+typedef struct wefe_pinvoke_report wefe_pinvoke_report;
+
+/* One resolved (or failed) ImplMap declaration. Text is truncated to the fixed buffers. */
+typedef struct wefe_pinvoke_binding {
+    char managed_type[256];
+    char managed_method[128];
+    char module[128];
+    char entry_point[128];
+    char resolved_export[128];
+    char forwarder[256];
+    char note[256];
+    char return_type[64];
+    uint32_t mapping_flags;
+    uint32_t ordinal;
+    uint32_t parameter_count;
+    int resolved;
+    int by_ordinal;
+    int forwarded;
+    int architecture_compatible;
+    int signature_valid;
+    int supports_last_error;
+    int no_mangle;
+    int calling_convention; /* 0 not-specified, 1 winapi, 2 cdecl, 3 stdcall, 4 thiscall, 5 fastcall */
+    int charset;            /* 0 not-specified, 2 ansi, 4 unicode, 6 auto */
+} wefe_pinvoke_binding;
+
+typedef struct wefe_pinvoke_issue {
+    int severity; /* 0 info, 1 warning, 2 error */
+    char code[64];
+    char message[512];
+    char module[128];
+    char managed_method[128];
+} wefe_pinvoke_issue;
+
+/* Audits every ImplMap row without loading a DLL. Directories are searched in order. */
+WEFE_API wefe_status_t wefe_pinvoke_audit(const wefe_image* image,
+                                          const char* const* search_directories,
+                                          size_t search_directory_count,
+                                          wefe_pinvoke_report** out, wefe_error** error);
+WEFE_API size_t wefe_pinvoke_binding_count(const wefe_pinvoke_report* report);
+WEFE_API wefe_status_t wefe_pinvoke_binding_at(const wefe_pinvoke_report* report, size_t index,
+                                               wefe_pinvoke_binding* out);
+WEFE_API size_t wefe_pinvoke_issue_count(const wefe_pinvoke_report* report);
+WEFE_API wefe_status_t wefe_pinvoke_issue_at(const wefe_pinvoke_report* report, size_t index,
+                                             wefe_pinvoke_issue* out);
+WEFE_API int wefe_pinvoke_ok(const wefe_pinvoke_report* report);
+/* 0 anycpu, 1 x86, 2 x64, 3 arm64, 4 unknown. */
+WEFE_API int wefe_pinvoke_target_architecture(const wefe_pinvoke_report* report);
+WEFE_API void wefe_pinvoke_report_free(wefe_pinvoke_report* report);
+
 /* Returns 1 when the digest stored in the signature matches the image contents. */
 WEFE_API int wefe_verify_signature_digest(const wefe_image* image);
 

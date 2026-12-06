@@ -106,17 +106,25 @@ void PeImage::ParseFileLayout(const ImageLoadOptions& options) {
                     "image declares " + std::to_string(m_CoffHeader.NumberOfSections) +
                         " sections, above the configured limit");
     }
-    if (m_CoffHeader.SizeOfOptionalHeader < OptionalHeader32PlusSize) {
+    if (m_CoffHeader.SizeOfOptionalHeader < OptionalHeader32Size) {
         throw Error(ErrorCode::InvalidCoffHeader,
                     "optional header size " + std::to_string(m_CoffHeader.SizeOfOptionalHeader) +
-                        " is smaller than the PE32+ minimum");
+                        " is smaller than the PE32 minimum");
     }
     if (OptionalHeaderOffset() + m_CoffHeader.SizeOfOptionalHeader > m_Bytes.size()) {
         throw Error(ErrorCode::InvalidOptionalHeader, "optional header lies outside the file");
     }
 
-    const std::uint32_t availableDirectories = static_cast<std::uint32_t>(
-        (m_CoffHeader.SizeOfOptionalHeader - OptionalHeader32PlusSize) / DataDirectoryEntrySize);
+    const std::uint16_t optionalMagic = reader.U16(OptionalHeaderOffset());
+    const std::size_t fixedHeaderSize = optionalMagic == OptionalHeader32Magic
+                                            ? OptionalHeader32Size
+                                            : OptionalHeader32PlusSize;
+    const std::size_t directoryBytes =
+        m_CoffHeader.SizeOfOptionalHeader >= fixedHeaderSize
+            ? m_CoffHeader.SizeOfOptionalHeader - fixedHeaderSize
+            : 0;
+    const std::uint32_t availableDirectories =
+        static_cast<std::uint32_t>(directoryBytes / DataDirectoryEntrySize);
     m_OptionalHeader = OptionalHeader::Parse(reader, OptionalHeaderOffset(), availableDirectories);
 
     if (m_CoffHeader.MachineType != Machine::Amd64) {
@@ -212,8 +220,16 @@ void PeImage::ParseMappedLayout(const ImageLoadOptions& options) {
     if (m_CoffHeader.NumberOfSections > options.MaximumSections) {
         throw Error(ErrorCode::LimitExceeded, "mapped image declares too many sections");
     }
-    const std::uint32_t availableDirectories = static_cast<std::uint32_t>(
-        (m_CoffHeader.SizeOfOptionalHeader - OptionalHeader32PlusSize) / DataDirectoryEntrySize);
+    const std::uint16_t optionalMagic = reader.U16(OptionalHeaderOffset());
+    const std::size_t fixedHeaderSize = optionalMagic == OptionalHeader32Magic
+                                            ? OptionalHeader32Size
+                                            : OptionalHeader32PlusSize;
+    const std::size_t directoryBytes =
+        m_CoffHeader.SizeOfOptionalHeader >= fixedHeaderSize
+            ? m_CoffHeader.SizeOfOptionalHeader - fixedHeaderSize
+            : 0;
+    const std::uint32_t availableDirectories =
+        static_cast<std::uint32_t>(directoryBytes / DataDirectoryEntrySize);
     m_OptionalHeader = OptionalHeader::Parse(reader, OptionalHeaderOffset(), availableDirectories);
 
     const std::uint64_t tableOffset = SectionTableOffset();
@@ -646,7 +662,9 @@ std::uint64_t PeImage::ReadU64Rva(Rva rva) const {
     return Reader(ReadRva(rva, 8), "rva").U64(0);
 }
 
-Va PeImage::ReadPointerRva(Rva rva) const { return ReadU64Rva(rva); }
+Va PeImage::ReadPointerRva(Rva rva) const {
+    return IsPe32Plus() ? ReadU64Rva(rva) : static_cast<Va>(ReadU32Rva(rva));
+}
 
 std::string PeImage::ReadStringRva(Rva rva, std::uint64_t limit) const {
     for (const Section& section : m_Sections) {

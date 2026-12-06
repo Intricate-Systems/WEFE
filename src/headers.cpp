@@ -125,17 +125,19 @@ void CoffHeader::WriteTo(Writer& writer, std::uint64_t offset) const {
 
 OptionalHeader OptionalHeader::Parse(const Reader& reader, std::uint64_t offset,
                                      std::uint32_t directoryCount) {
-    reader.RequireRange(offset, OptionalHeader32PlusSize);
+    reader.RequireRange(offset, 2);
     OptionalHeader header;
     header.Magic = reader.U16(offset);
-    if (header.Magic != OptionalHeader32PlusMagic) {
-        if (header.Magic == OptionalHeader32Magic) {
-            throw Error(ErrorCode::UnsupportedFormat,
-                        "PE32 (32-bit) optional header found; WEFE parses PE32+ only", offset);
-        }
+    std::size_t fixedSize = 0;
+    if (header.Magic == OptionalHeader32PlusMagic) {
+        fixedSize = OptionalHeader32PlusSize;
+    } else if (header.Magic == OptionalHeader32Magic) {
+        fixedSize = OptionalHeader32Size;
+    } else {
         throw Error(ErrorCode::InvalidOptionalHeader,
                     "unexpected optional header magic 0x" + Hex(header.Magic, 4), offset);
     }
+    reader.RequireRange(offset, fixedSize);
     header.MajorLinkerVersion = reader.U8(offset + 2);
     header.MinorLinkerVersion = reader.U8(offset + 3);
     header.SizeOfCode = reader.U32(offset + 4);
@@ -143,7 +145,12 @@ OptionalHeader OptionalHeader::Parse(const Reader& reader, std::uint64_t offset,
     header.SizeOfUninitializedData = reader.U32(offset + 12);
     header.AddressOfEntryPoint = reader.U32(offset + 16);
     header.BaseOfCode = reader.U32(offset + 20);
-    header.ImageBase = reader.U64(offset + 24);
+    if (header.IsPe32Plus()) {
+        header.ImageBase = reader.U64(offset + 24);
+    } else {
+        // PE32 has BaseOfData at +24 and a 32-bit ImageBase at +28.
+        header.ImageBase = reader.U32(offset + 28);
+    }
     header.SectionAlignment = reader.U32(offset + 32);
     header.FileAlignment = reader.U32(offset + 36);
     header.MajorOperatingSystemVersion = reader.U16(offset + 40);
@@ -158,16 +165,25 @@ OptionalHeader OptionalHeader::Parse(const Reader& reader, std::uint64_t offset,
     header.CheckSum = reader.U32(offset + 64);
     header.SubsystemType = static_cast<Subsystem>(reader.U16(offset + 68));
     header.DllCharacteristicsValue = static_cast<DllCharacteristics>(reader.U16(offset + 70));
-    header.SizeOfStackReserve = reader.U64(offset + 72);
-    header.SizeOfStackCommit = reader.U64(offset + 80);
-    header.SizeOfHeapReserve = reader.U64(offset + 88);
-    header.SizeOfHeapCommit = reader.U64(offset + 96);
-    header.LoaderFlags = reader.U32(offset + 104);
-    header.NumberOfRvaAndSizes = reader.U32(offset + 108);
+    if (header.IsPe32Plus()) {
+        header.SizeOfStackReserve = reader.U64(offset + 72);
+        header.SizeOfStackCommit = reader.U64(offset + 80);
+        header.SizeOfHeapReserve = reader.U64(offset + 88);
+        header.SizeOfHeapCommit = reader.U64(offset + 96);
+        header.LoaderFlags = reader.U32(offset + 104);
+        header.NumberOfRvaAndSizes = reader.U32(offset + 108);
+    } else {
+        header.SizeOfStackReserve = reader.U32(offset + 72);
+        header.SizeOfStackCommit = reader.U32(offset + 76);
+        header.SizeOfHeapReserve = reader.U32(offset + 80);
+        header.SizeOfHeapCommit = reader.U32(offset + 84);
+        header.LoaderFlags = reader.U32(offset + 88);
+        header.NumberOfRvaAndSizes = reader.U32(offset + 92);
+    }
 
     header.Directories.fill({});
     const std::uint32_t available = directoryCount < DirectoryCount ? directoryCount : DirectoryCount;
-    const std::uint64_t directoryBase = offset + OptionalHeader32PlusSize;
+    const std::uint64_t directoryBase = offset + fixedSize;
     for (std::uint32_t index = 0; index < available; ++index) {
         if (!reader.InRange(directoryBase + index * DataDirectoryEntrySize, DataDirectoryEntrySize)) {
             break;
@@ -188,6 +204,10 @@ Bytes OptionalHeader::Serialize() const {
 }
 
 void OptionalHeader::WriteTo(Writer& writer, std::uint64_t offset) const {
+    if (!IsPe32Plus()) {
+        throw Error(ErrorCode::UnsupportedFormat,
+                    "WEFE writes PE32+ optional headers only");
+    }
     const std::size_t size = OptionalHeader32PlusSize + DirectoryCount * DataDirectoryEntrySize;
     writer.EnsureRegion(offset, size);
     writer.PutU16(offset, Magic);
