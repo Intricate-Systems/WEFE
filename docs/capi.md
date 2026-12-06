@@ -106,9 +106,12 @@ attributes and the certificate chain. `root_der` is an optional DER trust anchor
 ## P/Invoke audit
 
 ```c
-const char* directories[] = {"build/native", "C:/Windows/System32"};
+char system[4][1024];
+const size_t system_count = wefe_pinvoke_default_search_directories(1, system, 4); /* x86 */
 wefe_pinvoke_report* report = NULL;
-if (wefe_pinvoke_audit(image, directories, 2, &report, &error) == WEFE_OK) {
+/* -1 detects the target architecture, 1 forces x86, which searches SysWOW64. */
+if (wefe_pinvoke_audit_ex(image, (const char* const*)system, system_count, 1, &report, &error) ==
+    WEFE_OK) {
     for (size_t i = 0; i < wefe_pinvoke_binding_count(report); ++i) {
         wefe_pinvoke_binding binding;
         if (wefe_pinvoke_binding_at(report, i, &binding) == WEFE_OK && !binding.resolved) {
@@ -120,10 +123,17 @@ if (wefe_pinvoke_audit(image, directories, 2, &report, &error) == WEFE_OK) {
 }
 ```
 
-The C report exposes the same bindings as the C++ API: resolution, ordinal, forwarder, architecture
-and signature flags, plus the calling convention and charset as the raw enum values. Return types
-are truncated into a fixed buffer and parameter types are not exposed; use the C++ API when you
-need the full managed signature. Issue severity is 0 for info, 1 for warning and 2 for error.
+The C report exposes the same bindings as the C++ API: resolution, ordinal, forwarder chain,
+architecture and signature flags, plus the calling convention and charset as the raw enum values.
+Return types are truncated into a fixed buffer and parameter types are not exposed; use the C++ API
+when you need the full managed signature. Issue severity is 0 for info, 1 for warning and 2 for
+error.
+
+`wefe_pinvoke_struct_count` and `wefe_pinvoke_struct_at` return the CLR layout of each value type
+used in a signature (size, pack, explicit layout, blittability, pointer-size dependence), and
+`wefe_pinvoke_struct_field_at` walks the fields with their offsets and sizes.
+`wefe_pinvoke_default_search_directories` fills a caller array with the same directories
+`DefaultNativeSearchDirectories` returns, so a C caller does not have to hardcode System32.
 
 ## Modification
 

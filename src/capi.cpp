@@ -1037,9 +1037,11 @@ wefe_status_t wefe_clr_serialize_metadata(const wefe_image* image, uint8_t** dat
     }
 }
 
-wefe_status_t wefe_pinvoke_audit(const wefe_image* image, const char* const* search_directories,
-                                 size_t search_directory_count, wefe_pinvoke_report** out,
-                                 wefe_error** error) {
+namespace {
+
+wefe_status_t RunPInvokeAudit(const wefe_image* image, const char* const* search_directories,
+                              size_t search_directory_count, int target_architecture,
+                              wefe_pinvoke_report** out, wefe_error** error) {
     if (image == nullptr || out == nullptr) {
         return Fail(error, static_cast<int>(wefe::ErrorCode::InvalidArgument),
                     "image and output are required");
@@ -1056,6 +1058,14 @@ wefe_status_t wefe_pinvoke_audit(const wefe_image* image, const char* const* sea
                 options.SearchDirectories.emplace_back(search_directories[index]);
             }
         }
+        switch (target_architecture) {
+            case 0: options.TargetArchitectureOverride = wefe::PInvokeTargetArch::AnyCpu; break;
+            case 1: options.TargetArchitectureOverride = wefe::PInvokeTargetArch::X86; break;
+            case 2: options.TargetArchitectureOverride = wefe::PInvokeTargetArch::X64; break;
+            case 3: options.TargetArchitectureOverride = wefe::PInvokeTargetArch::Arm64; break;
+            case 4: options.TargetArchitectureOverride = wefe::PInvokeTargetArch::Unknown; break;
+            default: break;
+        }
         const wefe::PInvokeReport result = wefe::AuditPInvokes(image->Image, options);
         auto* report = new (std::nothrow) wefe_pinvoke_report();
         if (report == nullptr) {
@@ -1067,6 +1077,22 @@ wefe_status_t wefe_pinvoke_audit(const wefe_image* image, const char* const* sea
     } catch (const std::exception& exception) {
         return Fail(error, exception);
     }
+}
+
+} // namespace
+
+wefe_status_t wefe_pinvoke_audit(const wefe_image* image, const char* const* search_directories,
+                                 size_t search_directory_count, wefe_pinvoke_report** out,
+                                 wefe_error** error) {
+    return RunPInvokeAudit(image, search_directories, search_directory_count, -1, out, error);
+}
+
+wefe_status_t wefe_pinvoke_audit_ex(const wefe_image* image,
+                                    const char* const* search_directories,
+                                    size_t search_directory_count, int target_architecture,
+                                    wefe_pinvoke_report** out, wefe_error** error) {
+    return RunPInvokeAudit(image, search_directories, search_directory_count, target_architecture,
+                           out, error);
 }
 
 size_t wefe_pinvoke_binding_count(const wefe_pinvoke_report* report) {
@@ -1101,6 +1127,7 @@ wefe_status_t wefe_pinvoke_binding_at(const wefe_pinvoke_report* report, size_t 
     out->no_mangle = declaration.NoMangle ? 1 : 0;
     out->calling_convention = static_cast<int>(declaration.CallingConvention);
     out->charset = static_cast<int>(declaration.CharSet);
+    CopyText(out->forwarder_chain, sizeof(out->forwarder_chain), binding.ForwarderChain);
     return WEFE_OK;
 }
 
@@ -1139,6 +1166,72 @@ int wefe_pinvoke_target_architecture(const wefe_pinvoke_report* report) {
         case wefe::PInvokeTargetArch::Unknown: return 4;
     }
     return 4;
+}
+
+size_t wefe_pinvoke_struct_count(const wefe_pinvoke_report* report) {
+    return report == nullptr ? 0 : report->Report.Structs.size();
+}
+
+wefe_status_t wefe_pinvoke_struct_at(const wefe_pinvoke_report* report, size_t index,
+                                     wefe_pinvoke_struct* out) {
+    if (report == nullptr || out == nullptr || index >= report->Report.Structs.size()) {
+        return WEFE_ERROR;
+    }
+    const wefe::PInvokeStructLayout& layout = report->Report.Structs[index];
+    std::memset(out, 0, sizeof(*out));
+    CopyText(out->name, sizeof(out->name), layout.Name);
+    out->size = layout.Size;
+    out->declared_size = layout.DeclaredSize;
+    out->pack = layout.Pack;
+    out->explicit_layout = layout.Explicit ? 1 : 0;
+    out->blittable = layout.Blittable ? 1 : 0;
+    out->pointer_size_dependent = layout.PointerSizeDependent ? 1 : 0;
+    out->field_count = layout.Fields.size();
+    return WEFE_OK;
+}
+
+wefe_status_t wefe_pinvoke_struct_field_at(const wefe_pinvoke_report* report,
+                                           size_t struct_index, size_t field_index,
+                                           wefe_pinvoke_struct_field* out) {
+    if (report == nullptr || out == nullptr || struct_index >= report->Report.Structs.size()) {
+        return WEFE_ERROR;
+    }
+    const wefe::PInvokeStructLayout& layout = report->Report.Structs[struct_index];
+    if (field_index >= layout.Fields.size()) {
+        return WEFE_ERROR;
+    }
+    const wefe::PInvokeStructField& field = layout.Fields[field_index];
+    std::memset(out, 0, sizeof(*out));
+    CopyText(out->name, sizeof(out->name), field.Name);
+    CopyText(out->type, sizeof(out->type), field.Type);
+    out->offset = field.Offset;
+    out->size = field.Size;
+    out->blittable = field.Blittable ? 1 : 0;
+    out->size_known = field.SizeKnown ? 1 : 0;
+    return WEFE_OK;
+}
+
+size_t wefe_pinvoke_default_search_directories(int target_architecture, char (*out)[1024],
+                                               size_t capacity) {
+    wefe::PInvokeTargetArch target = wefe::PInvokeTargetArch::AnyCpu;
+    switch (target_architecture) {
+        case 1: target = wefe::PInvokeTargetArch::X86; break;
+        case 2: target = wefe::PInvokeTargetArch::X64; break;
+        case 3: target = wefe::PInvokeTargetArch::Arm64; break;
+        case 4: target = wefe::PInvokeTargetArch::Unknown; break;
+        default: break;
+    }
+    const std::vector<std::filesystem::path> directories =
+        wefe::DefaultNativeSearchDirectories(target);
+    size_t written = 0;
+    for (const std::filesystem::path& directory : directories) {
+        if (out == nullptr || written >= capacity) {
+            break;
+        }
+        std::snprintf(out[written], 1024, "%s", directory.string().c_str());
+        ++written;
+    }
+    return written;
 }
 
 void wefe_pinvoke_report_free(wefe_pinvoke_report* report) { delete report; }

@@ -248,9 +248,28 @@ TEST(capi_pinvoke_audit) {
     wefe_pinvoke_report* report = nullptr;
     ASSERT_EQ(wefe_pinvoke_audit(image, directories, 1, &report, &error), WEFE_OK);
     ASSERT_TRUE(report != nullptr);
-    EXPECT_EQ(wefe_pinvoke_binding_count(report), static_cast<size_t>(5));
+    EXPECT_EQ(wefe_pinvoke_binding_count(report), static_cast<size_t>(10));
     EXPECT_EQ(wefe_pinvoke_ok(report), 0);
     EXPECT_EQ(wefe_pinvoke_target_architecture(report), 0);
+
+    EXPECT_EQ(wefe_pinvoke_struct_count(report), static_cast<size_t>(2));
+    wefe_pinvoke_struct layout{};
+    ASSERT_EQ(wefe_pinvoke_struct_at(report, 0, &layout), WEFE_OK);
+    EXPECT_TRUE(std::string(layout.name).rfind("PInvokeSample.", 0) == 0);
+    EXPECT_TRUE(layout.field_count >= static_cast<size_t>(1));
+    wefe_pinvoke_struct_field field{};
+    ASSERT_EQ(wefe_pinvoke_struct_field_at(report, 0, 0, &field), WEFE_OK);
+    EXPECT_TRUE(std::string(field.name).empty() == false);
+
+    char search_directories[4][1024];
+    EXPECT_TRUE(wefe_pinvoke_default_search_directories(1, search_directories, 4) >=
+                static_cast<size_t>(1));
+
+    wefe_pinvoke_report* x86 = nullptr;
+    ASSERT_EQ(wefe_pinvoke_audit_ex(image, directories, 1, 1, &x86, &error), WEFE_OK);
+    ASSERT_TRUE(x86 != nullptr);
+    EXPECT_EQ(wefe_pinvoke_target_architecture(x86), 1);
+    wefe_pinvoke_report_free(x86);
 
     wefe_pinvoke_binding binding{};
     ASSERT_EQ(wefe_pinvoke_binding_at(report, 0, &binding), WEFE_OK);
@@ -262,10 +281,18 @@ TEST(capi_pinvoke_audit) {
     EXPECT_EQ(binding.parameter_count, 1u);
 
     ASSERT_TRUE(wefe_pinvoke_issue_count(report) >= static_cast<size_t>(3));
-    wefe_pinvoke_issue issue{};
-    ASSERT_EQ(wefe_pinvoke_issue_at(report, 0, &issue), WEFE_OK);
-    EXPECT_EQ(issue.severity, 2);
-    EXPECT_TRUE(std::string(issue.code).find("missing") != std::string::npos);
+    bool saw_error = false;
+    for (size_t index = 0; index < wefe_pinvoke_issue_count(report); ++index) {
+        wefe_pinvoke_issue issue{};
+        ASSERT_EQ(wefe_pinvoke_issue_at(report, index, &issue), WEFE_OK);
+        if (issue.severity != 2) {
+            continue;
+        }
+        saw_error = true;
+        EXPECT_TRUE(std::string(issue.code).find("missing") != std::string::npos);
+        break;
+    }
+    EXPECT_TRUE(saw_error);
 
     wefe_pinvoke_report_free(report);
     wefe_image_free(image);

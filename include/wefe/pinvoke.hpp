@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -92,6 +93,8 @@ struct PInvokeBinding {
     std::string ResolvedExport;
     bool Forwarded = false;
     std::string ForwarderTarget;
+    // Every hop of the forwarder chain, e.g. "kernel32.dll!Sleep -> KERNELBASE.dll!Sleep".
+    std::string ForwarderChain;
     bool ArchitectureCompatible = true;
     std::string ModulePath;
     std::string Note;
@@ -105,28 +108,71 @@ struct PInvokeIssue {
     std::string ManagedMethod;
 };
 
+// One instance field of a value type used in a P/Invoke signature.
+struct PInvokeStructField {
+    std::string Name;
+    std::string Type;
+    std::uint32_t Offset = 0;
+    std::uint32_t Size = 0;
+    bool Blittable = true;
+    bool SizeKnown = true;
+};
+
+// Field layout of a value type marshalled through a P/Invoke signature, following the CLR's
+// sequential/explicit layout rules with the type's ClassLayout pack.
+struct PInvokeStructLayout {
+    std::string Name;
+    std::uint32_t Size = 0;
+    // StructLayout(Size = ...) when the metadata records one, otherwise 0.
+    std::uint32_t DeclaredSize = 0;
+    std::uint16_t Pack = 8;
+    bool Explicit = false;
+    bool Blittable = true;
+    bool PointerSizeDependent = false;
+    bool SizeKnown = true;
+    std::vector<PInvokeStructField> Fields;
+};
+
 struct PInvokeAuditOptions {
     // Directories searched in order for the native modules named by DllImport/LibraryImport.
+    // Put the target process directory first: see DefaultNativeSearchDirectories.
     std::vector<std::filesystem::path> SearchDirectories;
-    // Follow one level of export forwarders (KERNELBASE.Sleep, api-ms-win-...!Foo) to check the
-    // target module when it is available in the search directories.
+    // Follow export forwarders (KERNELBASE.Sleep, api-ms-win-...!Foo) through the whole chain to
+    // the module that finally implements the function.
     bool FollowForwarders = true;
     // Report a declaration as incompatible when its native module cannot load in the assembly's
     // target process architecture.
     bool CheckArchitecture = true;
+    // Analyse the field layout of value types used in the signatures and report layouts that the
+    // native side will not match.
+    bool CheckStructLayouts = true;
+    // Audits against this architecture instead of the one detected from the assembly header.
+    std::optional<PInvokeTargetArch> TargetArchitectureOverride;
 };
 
 struct PInvokeReport {
     PInvokeTargetArch TargetArchitecture = PInvokeTargetArch::Unknown;
+    std::vector<std::string> SearchDirectories;
     std::vector<PInvokeDeclaration> Declarations;
     std::vector<PInvokeBinding> Bindings;
     std::vector<PInvokeNativeModule> Modules;
+    std::vector<PInvokeStructLayout> Structs;
     std::vector<PInvokeIssue> Issues;
 
     [[nodiscard]] std::size_t ErrorCount() const noexcept;
     [[nodiscard]] std::size_t WarningCount() const noexcept;
     [[nodiscard]] bool Ok() const noexcept { return ErrorCount() == 0; }
 };
+
+// Architecture the assembly is built for, taken from the machine type and the CLR header flags.
+[[nodiscard]] PInvokeTargetArch TargetArchitecture(const PeImage& assembly);
+
+// Directories a Windows process of the given width searches for a native module, most specific
+// first. A 32-bit process sees System32 through WOW64 redirection, which is SysWOW64 on disk, so
+// an x86 target resolves to SysWOW64 instead of the 64-bit System32 files. On 32-bit Windows,
+// where SysWOW64 does not exist, the single System32 directory is used.
+[[nodiscard]] std::vector<std::filesystem::path> DefaultNativeSearchDirectories(
+    PInvokeTargetArch target);
 
 // Reads every ImplMap row and resolves its managed method, declaring type and signature. A field
 // forward (MemberForwarded pointing at a Field) is skipped because it is not a P/Invoke call.

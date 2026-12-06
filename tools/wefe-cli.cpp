@@ -45,9 +45,10 @@ void PrintUsage() {
         "\n"
         "options:\n"
         "  --json              machine readable output where supported\n"
-        "  --native-dir <dir>  extra native module directory (pinvoke, repeatable)\n"
-        "  --no-system         do not add System32 or PATH (pinvoke)\n"
-        "  --no-forwarders     do not follow export forwarders (pinvoke)\n",
+        "  --native-dir <dir>  native module directory, searched first (pinvoke, repeatable)\n"
+        "  --arch <arch>       audit for anycpu, x86, x64 or arm64 instead of the assembly\n"
+        "  --no-system         do not add System32/SysWOW64 or PATH (pinvoke)\n"
+        "  --no-forwarders     do not follow export forwarder chains (pinvoke)\n",
         std::string(LibraryVersion).c_str());
 }
 
@@ -640,6 +641,17 @@ void PrintPInvokeReport(const PInvokeReport& report) {
     std::printf("target            %s\n", std::string(ToString(report.TargetArchitecture)).c_str());
     std::printf("declarations      %zu\n", report.Declarations.size());
 
+    if (!report.SearchDirectories.empty()) {
+        std::printf("\nsearch path:\n");
+        for (std::size_t index = 0; index < report.SearchDirectories.size() && index < 12;
+             ++index) {
+            std::printf("  %s\n", report.SearchDirectories[index].c_str());
+        }
+        if (report.SearchDirectories.size() > 12) {
+            std::printf("  ... (%zu more)\n", report.SearchDirectories.size() - 12);
+        }
+    }
+
     if (!report.Modules.empty()) {
         std::printf("\nmodules:\n");
         for (const PInvokeNativeModule& module : report.Modules) {
@@ -649,6 +661,21 @@ void PrintPInvokeReport(const PInvokeReport& report) {
                             module.Path.c_str());
             } else {
                 std::printf("  %-24s missing\n", module.Name.c_str());
+            }
+        }
+    }
+
+    if (!report.Structs.empty()) {
+        std::printf("\nstructs:\n");
+        for (const PInvokeStructLayout& layout : report.Structs) {
+            std::printf("  %-32s %4u bytes%s%s%s\n", layout.Name.c_str(),
+                        static_cast<unsigned>(layout.Size),
+                        layout.Blittable ? "" : " (not blittable)",
+                        layout.Explicit ? " (explicit)" : "",
+                        layout.SizeKnown ? "" : " (size is a lower bound)");
+            for (const PInvokeStructField& field : layout.Fields) {
+                std::printf("      +%-4u %-16s %s\n", static_cast<unsigned>(field.Offset),
+                            field.Type.c_str(), field.Name.c_str());
             }
         }
     }
@@ -670,10 +697,13 @@ void PrintPInvokeReport(const PInvokeReport& report) {
             if (binding.Forwarded) {
                 std::printf(" [forwarded to %s]", binding.ForwarderTarget.c_str());
             }
-            if (!binding.Note.empty()) {
+            if (!binding.Note.empty() && binding.ForwarderChain.empty()) {
                 std::printf(" (%s)", binding.Note.c_str());
             }
             std::printf("\n");
+            if (!binding.ForwarderChain.empty()) {
+                std::printf("      chain: %s\n", binding.ForwarderChain.c_str());
+            }
         }
     }
 
@@ -705,7 +735,14 @@ void PrintPInvokeJson(const PInvokeReport& report) {
     out += ",\n  \"ok\": ";
     out += report.Ok() ? "true" : "false";
 
-    out += ",\n  \"declarations\": [";
+    out += ",\n  \"searchDirectories\": [";
+    for (std::size_t index = 0; index < report.SearchDirectories.size(); ++index) {
+        if (index != 0) {
+            out += ", ";
+        }
+        out += JsonQuote(report.SearchDirectories[index]);
+    }
+    out += "],\n  \"declarations\": [";
     for (std::size_t index = 0; index < report.Declarations.size(); ++index) {
         const PInvokeDeclaration& declaration = report.Declarations[index];
         if (index != 0) {
@@ -768,6 +805,45 @@ void PrintPInvokeJson(const PInvokeReport& report) {
         out += JsonQuote(module.Error);
         out += "}";
     }
+    out += "\n  ],\n  \"structs\": [";
+    for (std::size_t index = 0; index < report.Structs.size(); ++index) {
+        const PInvokeStructLayout& layout = report.Structs[index];
+        if (index != 0) {
+            out += ',';
+        }
+        out += "\n    {\"name\": ";
+        out += JsonQuote(layout.Name);
+        out += ", \"size\": ";
+        out += std::to_string(layout.Size);
+        out += ", \"declaredSize\": ";
+        out += std::to_string(layout.DeclaredSize);
+        out += ", \"pack\": ";
+        out += std::to_string(layout.Pack);
+        out += ", \"explicitLayout\": ";
+        out += layout.Explicit ? "true" : "false";
+        out += ", \"blittable\": ";
+        out += layout.Blittable ? "true" : "false";
+        out += ", \"pointerSizeDependent\": ";
+        out += layout.PointerSizeDependent ? "true" : "false";
+        out += ", \"fields\": [";
+        for (std::size_t field = 0; field < layout.Fields.size(); ++field) {
+            if (field != 0) {
+                out += ", ";
+            }
+            out += "{\"name\": ";
+            out += JsonQuote(layout.Fields[field].Name);
+            out += ", \"type\": ";
+            out += JsonQuote(layout.Fields[field].Type);
+            out += ", \"offset\": ";
+            out += std::to_string(layout.Fields[field].Offset);
+            out += ", \"size\": ";
+            out += std::to_string(layout.Fields[field].Size);
+            out += ", \"blittable\": ";
+            out += layout.Fields[field].Blittable ? "true" : "false";
+            out += "}";
+        }
+        out += "]}";
+    }
     out += "\n  ],\n  \"bindings\": [";
 
     for (std::size_t index = 0; index < report.Bindings.size(); ++index) {
@@ -785,6 +861,8 @@ void PrintPInvokeJson(const PInvokeReport& report) {
         out += binding.Forwarded ? "true" : "false";
         out += ", \"forwarderTarget\": ";
         out += JsonQuote(binding.ForwarderTarget);
+        out += ", \"forwarderChain\": ";
+        out += JsonQuote(binding.ForwarderChain);
         out += ", \"architectureCompatible\": ";
         out += binding.ArchitectureCompatible ? "true" : "false";
         out += ", \"modulePath\": ";
@@ -823,13 +901,13 @@ int RunPInvoke(int argc, char** argv) {
     }
     const std::string path = argv[2];
     PInvokeAuditOptions options;
-    const std::filesystem::path assemblyPath(path);
-    if (!assemblyPath.parent_path().empty()) {
-        options.SearchDirectories.push_back(assemblyPath.parent_path());
-    }
+    std::vector<std::filesystem::path> nativeDirectories;
+    std::vector<std::filesystem::path> pathDirectories;
+    std::optional<PInvokeTargetArch> overrideArchitecture;
 
     bool searchSystem = true;
     bool json = false;
+    bool followForwarders = true;
     for (int index = 3; index < argc; ++index) {
         const std::string_view argument = argv[index];
         if (argument == "--native-dir") {
@@ -837,13 +915,31 @@ int RunPInvoke(int argc, char** argv) {
                 std::fprintf(stderr, "--native-dir needs a directory\n");
                 return 2;
             }
-            options.SearchDirectories.emplace_back(argv[++index]);
+            nativeDirectories.emplace_back(argv[++index]);
         } else if (argument == "--no-system") {
             searchSystem = false;
         } else if (argument == "--json") {
             json = true;
         } else if (argument == "--no-forwarders") {
-            options.FollowForwarders = false;
+            followForwarders = false;
+        } else if (argument == "--arch") {
+            if (index + 1 >= argc) {
+                std::fprintf(stderr, "--arch needs anycpu, x86, x64 or arm64\n");
+                return 2;
+            }
+            const std::string_view name = argv[++index];
+            if (name == "anycpu") {
+                overrideArchitecture = PInvokeTargetArch::AnyCpu;
+            } else if (name == "x86") {
+                overrideArchitecture = PInvokeTargetArch::X86;
+            } else if (name == "x64") {
+                overrideArchitecture = PInvokeTargetArch::X64;
+            } else if (name == "arm64") {
+                overrideArchitecture = PInvokeTargetArch::Arm64;
+            } else {
+                std::fprintf(stderr, "unknown architecture '%s'\n", std::string(name).c_str());
+                return 2;
+            }
         } else {
             std::fprintf(stderr, "unknown pinvoke option '%s'\n", std::string(argument).c_str());
             return 2;
@@ -851,10 +947,6 @@ int RunPInvoke(int argc, char** argv) {
     }
 
     if (searchSystem) {
-        const std::string root = EnvironmentValue("SystemRoot");
-        if (!root.empty()) {
-            options.SearchDirectories.emplace_back(std::filesystem::path(root) / "System32");
-        }
         const std::string pathVariable = EnvironmentValue("PATH");
         if (!pathVariable.empty()) {
 #ifdef _WIN32
@@ -869,7 +961,7 @@ int RunPInvoke(int argc, char** argv) {
                 const std::string entry = paths.substr(
                     begin, end == std::string::npos ? std::string::npos : end - begin);
                 if (!entry.empty()) {
-                    options.SearchDirectories.emplace_back(entry);
+                    pathDirectories.emplace_back(entry);
                 }
                 if (end == std::string::npos) {
                     break;
@@ -881,6 +973,31 @@ int RunPInvoke(int argc, char** argv) {
 
     try {
         const PeImage assembly = PeImage::FromFile(path);
+        const PInvokeTargetArch target =
+            overrideArchitecture.value_or(TargetArchitecture(assembly));
+        options.FollowForwarders = followForwarders;
+        options.TargetArchitectureOverride = target;
+
+        // Explicit directories win, then the assembly's own directory (the loader looks there
+        // before the Windows directory), then the Windows directory that matches the target
+        // process width: SysWOW64 for x86, System32 for x64 and arm64.
+        for (const std::filesystem::path& directory : nativeDirectories) {
+            options.SearchDirectories.push_back(directory);
+        }
+        const std::filesystem::path assemblyDirectory =
+            std::filesystem::path(path).parent_path();
+        if (!assemblyDirectory.empty()) {
+            options.SearchDirectories.push_back(assemblyDirectory);
+        }
+        if (searchSystem) {
+            for (const std::filesystem::path& directory : DefaultNativeSearchDirectories(target)) {
+                options.SearchDirectories.push_back(directory);
+            }
+            for (const std::filesystem::path& directory : pathDirectories) {
+                options.SearchDirectories.push_back(directory);
+            }
+        }
+
         const PInvokeReport report = AuditPInvokes(assembly, options);
         if (json) {
             PrintPInvokeJson(report);

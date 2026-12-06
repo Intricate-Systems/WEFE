@@ -319,7 +319,30 @@ typedef struct wefe_pinvoke_binding {
     int no_mangle;
     int calling_convention; /* 0 not-specified, 1 winapi, 2 cdecl, 3 stdcall, 4 thiscall, 5 fastcall */
     int charset;            /* 0 not-specified, 2 ansi, 4 unicode, 6 auto */
+    char forwarder_chain[512]; /* every hop, e.g. "kernel32.dll!Sleep -> KERNELBASE.dll!Sleep" */
 } wefe_pinvoke_binding;
+
+/* One instance field of a value type used in a P/Invoke signature. */
+typedef struct wefe_pinvoke_struct_field {
+    char name[128];
+    char type[128];
+    uint32_t offset;
+    uint32_t size;
+    int blittable;
+    int size_known;
+} wefe_pinvoke_struct_field;
+
+/* CLR layout of a value type marshalled through a P/Invoke signature. */
+typedef struct wefe_pinvoke_struct {
+    char name[256];
+    uint32_t size;
+    uint32_t declared_size; /* StructLayout(Size = ...), 0 when not specified */
+    uint16_t pack;
+    int explicit_layout;
+    int blittable;
+    int pointer_size_dependent;
+    size_t field_count;
+} wefe_pinvoke_struct;
 
 typedef struct wefe_pinvoke_issue {
     int severity; /* 0 info, 1 warning, 2 error */
@@ -334,6 +357,13 @@ WEFE_API wefe_status_t wefe_pinvoke_audit(const wefe_image* image,
                                           const char* const* search_directories,
                                           size_t search_directory_count,
                                           wefe_pinvoke_report** out, wefe_error** error);
+/* Same audit, but resolved for an explicit target architecture instead of the one detected from
+ * the assembly. target_architecture: -1 detect, 0 anycpu, 1 x86, 2 x64, 3 arm64, 4 unknown. */
+WEFE_API wefe_status_t wefe_pinvoke_audit_ex(const wefe_image* image,
+                                             const char* const* search_directories,
+                                             size_t search_directory_count,
+                                             int target_architecture,
+                                             wefe_pinvoke_report** out, wefe_error** error);
 WEFE_API size_t wefe_pinvoke_binding_count(const wefe_pinvoke_report* report);
 WEFE_API wefe_status_t wefe_pinvoke_binding_at(const wefe_pinvoke_report* report, size_t index,
                                                wefe_pinvoke_binding* out);
@@ -343,6 +373,17 @@ WEFE_API wefe_status_t wefe_pinvoke_issue_at(const wefe_pinvoke_report* report, 
 WEFE_API int wefe_pinvoke_ok(const wefe_pinvoke_report* report);
 /* 0 anycpu, 1 x86, 2 x64, 3 arm64, 4 unknown. */
 WEFE_API int wefe_pinvoke_target_architecture(const wefe_pinvoke_report* report);
+WEFE_API size_t wefe_pinvoke_struct_count(const wefe_pinvoke_report* report);
+WEFE_API wefe_status_t wefe_pinvoke_struct_at(const wefe_pinvoke_report* report, size_t index,
+                                              wefe_pinvoke_struct* out);
+WEFE_API wefe_status_t wefe_pinvoke_struct_field_at(const wefe_pinvoke_report* report,
+                                                    size_t struct_index, size_t field_index,
+                                                    wefe_pinvoke_struct_field* out);
+/* Search directories the Windows loader uses for a process of the given width, most specific
+ * first: SysWOW64 for x86, System32 for x64 and arm64. Writes up to capacity paths into out
+ * (sized PATH_MAX) and returns the number written. */
+WEFE_API size_t wefe_pinvoke_default_search_directories(int target_architecture,
+                                                        char (*out)[1024], size_t capacity);
 WEFE_API void wefe_pinvoke_report_free(wefe_pinvoke_report* report);
 
 /* Returns 1 when the digest stored in the signature matches the image contents. */

@@ -186,6 +186,8 @@ directories and checks the export. No DLL is loaded, so this works on files for 
 
 ```cpp
 wefe::PInvokeAuditOptions options;
+const wefe::PInvokeTargetArch target = wefe::TargetArchitecture(image);
+options.SearchDirectories = wefe::DefaultNativeSearchDirectories(target);
 options.SearchDirectories.push_back("build/native");
 const wefe::PInvokeReport report = wefe::AuditPInvokes(image, options);
 for (const wefe::PInvokeBinding& binding : report.Bindings) {
@@ -199,14 +201,31 @@ return report.Ok() ? 0 : 1;
 Exports are matched case-sensitively, as the loader does. When `ExactSpelling` is false (the
 `NoMangle` bit is clear), the audit also tries the `A` or `W` suffix selected by `CharSet`, after
 the exact name, matching the runtime's unmangled-first search order. Ordinal imports use the
-absolute export ordinal. Forwarders are followed one level when the target module is available;
-an API set that has no file is reported as a warning, not a failure. Architecture is checked
-against the assembly's target: AnyCPU accepts a native module of any width, while an x64 assembly
-with an x86 module is an error.
+absolute export ordinal. A missing name is reported with the export that was probably meant: a
+case-only difference, the opposite `A`/`W` suffix (`export.charset_mismatch`) or the closest
+spellings. Forwarders are followed through the whole chain, so `kernel32!CloseThreadpool` is
+verified against `ntdll!TpReleasePool`; a loop is an error, an API set with no file on disk is a
+warning, and every hop is kept in `ForwarderChain`. Architecture is checked against the assembly's
+target: AnyCPU accepts a native module of any width, while an x64 assembly with an x86 module is an
+error.
 
-The report separates declarations, resolved modules, bindings and issues. `ErrorCount()` counts
-only `PInvokeSeverity::Error`; warnings cover unreadable managed signatures and forwarder targets
-that cannot be inspected. The CLI exposes the same data with `wefe pinvoke` and `--json`.
+`DefaultNativeSearchDirectories(target)` returns the directories a process of that width searches:
+SysWOW64 for `X86`, System32 for `X64` and `Arm64`, and both for AnyCPU. Searching System32 for an
+x86 assembly reads the 64-bit kernel32 and reports architecture errors that do not exist.
+`TargetArchitecture(assembly)` exposes the detection the audit performs, and
+`PInvokeAuditOptions::TargetArchitectureOverride` audits for another width.
+
+`CheckStructLayouts` (on by default) lays out every value type reached through a signature the way
+the CLR does: sequential fields aligned to `min(pack, field size)` or the explicit `FieldLayout`
+offsets, static and literal fields skipped, `bool` widened to 4 bytes, `char` 2 bytes and pointers
+sized for the target. The result is in `report.Structs` with per-field offsets and sizes, and
+issues are raised for non-blittable structs, pointer-sized fields whose size depends on the
+process, unknown field sizes and a `StructLayout(Size = ...)` smaller than the fields need.
+
+The report separates declarations, resolved modules, bindings, structs and issues. `ErrorCount()`
+counts only `PInvokeSeverity::Error`; warnings cover unreadable managed signatures, non-blittable
+structs and forwarder targets that cannot be inspected. `SearchDirectories` records the path that
+was searched. The CLI exposes the same data with `wefe pinvoke` and `--json`.
 
 ## Authenticode
 

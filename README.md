@@ -27,8 +27,11 @@ anything that has to change a binary and still hand back a file Windows will loa
   metadata table rows and heaps, and bound imports. Edits made inside an `ImageTransaction` roll
   back cleanly when they do not work out.
 * Audits P/Invoke contracts: reads every `ImplMap` row, decodes the managed signature, resolves the
-  native module and checks the export name, ordinal, forwarded target and process architecture. It
-  reads AnyCPU and x86 managed assemblies as well as 64-bit ones.
+  native module and checks the export name, ordinal, the whole forwarder chain and process
+  architecture. The search path follows the target process, so an x86 assembly is checked against
+  the SysWOW64 kernel32 instead of the 64-bit System32 one. Value types used in signatures are laid
+  out the way the CLR does and fields the native side will not match are reported. It reads AnyCPU
+  and x86 managed assemblies as well as 64-bit ones.
 * Rebuilds a loadable file. Directories that changed are republished in a new section, the overlay
   and certificate table are kept, the checksum is recomputed when asked, and unmodified gaps and
   padding are copied through. `ValidateRebuild()` serializes, reparses and validates the result.
@@ -177,8 +180,11 @@ WEFE reads PE32 and PE32+ images. PE32 input (including AnyCPU and x86 managed a
 read-only: the parser, CLR metadata reader and P/Invoke audit accept it, while `Serialize` and the
 writer reject it with `UnsupportedFormat`. PE32+ images for AMD64 are read, edited and written.
 Images for other machines are parsed with a warning but are not written. The P/Invoke audit checks
-metadata, module resolution, export names and ordinals, forwarders and process architecture; it
-does not model marshalling or validate struct layout. WEFE does not disassemble code: it moves
+metadata, module resolution, export names and ordinals, the full forwarder chain, process
+architecture and the CLR field layout of value types used in signatures. It reads field layout from
+metadata and does not model per-field `MarshalAs` or `StructLayout` marshalling attributes, so a
+struct with explicitly marshalled fields is reported from its metadata layout alone. WEFE does not
+disassemble code: it moves
 bytes and keeps the metadata in step, so anything that needs to understand instruction boundaries
 belongs in a disassembler of your choice. Authenticode verification covers the digest binding, the
 RSA PKCS#1 v1.5 signature over the authenticated attributes and the certificate chain up to a
